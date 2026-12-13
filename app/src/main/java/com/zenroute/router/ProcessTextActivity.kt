@@ -48,10 +48,6 @@ import com.zenroute.router.ui.theme.tactilePress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
-/**
- * Floating translucent overlay launched when the user highlights text in any app
- * and selects "Ask ZenRoute AI".
- */
 class ProcessTextActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,7 +94,6 @@ private fun ProcessTextOverlay(
             try {
                 val sb = StringBuilder()
                 val res = app.routerEngine.routeChat(
-                    requestedModel = "auto-fast",
                     messages = listOf(
                         ChatMessage("system", instruction),
                         ChatMessage("user", sourceText)
@@ -114,7 +109,7 @@ private fun ProcessTextOverlay(
                     }
                 )
                 output = res.content
-                meta = "${res.providerName} • ${res.latencyMs}ms"
+                meta = "${res.providerName} • ${res.modelUsed.substringAfterLast('/')} • ${res.latencyMs}ms"
             } catch (e: Exception) {
                 output = e.message ?: "Error running action"
                 meta = "Failed"
