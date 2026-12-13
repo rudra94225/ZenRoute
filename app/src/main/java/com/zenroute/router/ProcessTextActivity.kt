@@ -216,7 +216,7 @@ private fun ProcessTextOverlay(
                     }
                 } else {
                     Text(
-                        text = ""${sourceText.take(140)}${if (sourceText.length > 140) "..." else ""}"",
+                        text = "\"${sourceText.take(140)}${if (sourceText.length > 140) "..." else ""}\"",
                         style = ZenType.Body
                     )
                 }
