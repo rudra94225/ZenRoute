@@ -82,10 +82,8 @@ fun ExpressiveSurface(
                     } else {
                         drawRect(
                             brush = Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0f to Color.White.copy(alpha = 0.055f),
-                                    0.22f to Color.Transparent
-                                )
+                                0f to Color.White.copy(alpha = 0.055f),
+                                0.22f to Color.Transparent
                             )
                         )
                     }
