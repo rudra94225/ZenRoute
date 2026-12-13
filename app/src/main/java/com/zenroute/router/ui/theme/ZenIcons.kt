@@ -270,4 +270,79 @@ object ZenIcons {
             }
         }
     }
+
+    val StarOutline: ImageVector by lazy {
+        strokeIcon("StarOutline") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3.2f)
+                lineTo(14.7f, 8.7f)
+                lineTo(20.8f, 9.6f)
+                lineTo(16.4f, 13.9f)
+                lineTo(17.4f, 20f)
+                lineTo(12f, 17.1f)
+                lineTo(6.6f, 20f)
+                lineTo(7.6f, 13.9f)
+                lineTo(3.2f, 9.6f)
+                lineTo(9.3f, 8.7f)
+                close()
+            }
+        }
+    }
+
+    val StarFilled: ImageVector by lazy {
+        strokeIcon("StarFilled") {
+            path(
+                fill = SolidColor(Color.White)
+            ) {
+                moveTo(12f, 3.2f)
+                lineTo(14.7f, 8.7f)
+                lineTo(20.8f, 9.6f)
+                lineTo(16.4f, 13.9f)
+                lineTo(17.4f, 20f)
+                lineTo(12f, 17.1f)
+                lineTo(6.6f, 20f)
+                lineTo(7.6f, 13.9f)
+                lineTo(3.2f, 9.6f)
+                lineTo(9.3f, 8.7f)
+                close()
+            }
+        }
+    }
+
+    val Refresh: ImageVector by lazy {
+        strokeIcon("Refresh") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(20f, 12f)
+                arcToRelative(8f, 8f, 0f, true, true, -2.3f, -5.7f)
+                moveTo(20f, 4f)
+                lineTo(20f, 9.5f)
+                lineTo(14.5f, 9.5f)
+            }
+        }
+    }
+
+    val ChevronDown: ImageVector by lazy {
+        strokeIcon("ChevronDown") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.1f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(6f, 9f)
+                lineTo(12f, 15f)
+                lineTo(18f, 9f)
+            }
+        }
+    }
 }
