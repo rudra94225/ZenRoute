@@ -1,1 +1,6 @@
-
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="amoled_black">#000000</color>
+    <color name="zenroute_surface">#101115</color>
+    <color name="zenroute_accent">#7CFFCB</color>
+</resources>

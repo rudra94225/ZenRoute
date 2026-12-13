@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ZenRoute</string>
+    <string name="tile_label">ZenRoute</string>
+    <string name="process_text_label">Ask ZenRoute AI</string>
+</resources>
