@@ -164,7 +164,10 @@ fun ConnectScreen(app: ZenRouteApp) {
                 export OPENAI_BASE_URL="$baseUrl"
                 export OPENAI_API_KEY="$localToken"
                 # Works with Aider, Cline, OpenCode, or curl:
-                curl $baseUrl/chat/completions                   -H "Authorization: Bearer $localToken"                   -H "Content-Type: application/json"                   -d '{"model":"auto-fast","messages":[{"role":"user","content":"Hi"}]}'
+                curl $baseUrl/chat/completions \
+                  -H "Authorization: Bearer $localToken" \
+                  -H "Content-Type: application/json" \
+                  -d '{"model":"auto-fast","messages":[{"role":"user","content":"Hi"}]}'
             """.trimIndent()
 
             ExpressiveSurface(
@@ -209,10 +212,8 @@ fun ConnectScreen(app: ZenRouteApp) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("ANDROID SYSTEM INTEGRATIONS", style = ZenType.MicroLabel)
                     Text(
-                        text = "• Quick Settings Tile: Edit your notification shade and drag 'ZenRoute' in for one-tap ON/OFF.
-" +
-                            "• Highlight-Anywhere AI: Select text in Chrome, PDFs, or Notes and tap 'Ask ZenRoute AI'.
-" +
+                        text = "• Quick Settings Tile: Edit your notification shade and drag 'ZenRoute' in for one-tap ON/OFF.\n" +
+                            "• Highlight-Anywhere AI: Select text in Chrome, PDFs, or Notes and tap 'Ask ZenRoute AI'.\n" +
                             "• MacroDroid / Tasker Broadcast: Send intent action 'com.zenroute.router.ACTION_PROMPT' with string extra 'prompt', listen to 'com.zenroute.router.ACTION_RESPONSE'.",
                         style = ZenType.Body
                     )
