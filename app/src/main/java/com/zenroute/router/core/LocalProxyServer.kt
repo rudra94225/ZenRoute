@@ -206,18 +206,12 @@ class LocalProxyServer(
                 fun ensureSseHeaders() {
                     if (!headersWritten) {
                         val head = buildString {
-                            append("HTTP/1.1 200 OK
-")
-                            append("Content-Type: text/event-stream; charset=utf-8
-")
-                            append("Cache-Control: no-cache
-")
-                            append("Connection: close
-")
-                            append("Access-Control-Allow-Origin: *
-")
-                            append("
-")
+                            append("HTTP/1.1 200 OK\r\n")
+                            append("Content-Type: text/event-stream; charset=utf-8\r\n")
+                            append("Cache-Control: no-cache\r\n")
+                            append("Connection: close\r\n")
+                            append("Access-Control-Allow-Origin: *\r\n")
+                            append("\r\n")
                         }
                         output.write(head.toByteArray(Charsets.UTF_8))
                         output.flush()
@@ -233,20 +227,14 @@ class LocalProxyServer(
                     onStreamDelta = { delta ->
                         ensureSseHeaders()
                         val chunk = UpstreamClient.buildOpenAiStreamChunk(streamId, model, delta, null)
-                        output.write("data: $chunk
-
-".toByteArray(Charsets.UTF_8))
+                        output.write("data: $chunk\n\n".toByteArray(Charsets.UTF_8))
                         output.flush()
                     }
                 )
                 ensureSseHeaders()
                 val doneChunk = UpstreamClient.buildOpenAiStreamChunk(streamId, "${result.providerId}/${result.modelUsed}", null, "stop")
-                output.write("data: $doneChunk
-
-".toByteArray(Charsets.UTF_8))
-                output.write("data: [DONE]
-
-".toByteArray(Charsets.UTF_8))
+                output.write("data: $doneChunk\n\n".toByteArray(Charsets.UTF_8))
+                output.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
                 output.flush()
             } else {
                 val result = routerEngine.routeChat(
@@ -277,22 +265,14 @@ class LocalProxyServer(
     private fun writeJsonResponse(output: BufferedOutputStream, status: Int, reason: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
         val headers = buildString {
-            append("HTTP/1.1 $status $reason
-")
-            append("Content-Type: application/json; charset=utf-8
-")
-            append("Content-Length: ${bytes.size}
-")
-            append("Access-Control-Allow-Origin: *
-")
-            append("Access-Control-Allow-Headers: Authorization, Content-Type
-")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS
-")
-            append("Connection: close
-")
-            append("
-")
+            append("HTTP/1.1 $status $reason\r\n")
+            append("Content-Type: application/json; charset=utf-8\r\n")
+            append("Content-Length: ${bytes.size}\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Headers: Authorization, Content-Type\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("Connection: close\r\n")
+            append("\r\n")
         }
         output.write(headers.toByteArray(Charsets.UTF_8))
         if (bytes.isNotEmpty()) output.write(bytes)
@@ -307,11 +287,9 @@ class LocalProxyServer(
             if (b == -1) {
                 return if (buf.size() == 0) null else buf.toString("UTF-8")
             }
-            if (b == '
-'.code) {
+            if (b == '\n'.code) {
                 val bytes = buf.toByteArray()
-                val len = if (prev == '
-'.code && bytes.isNotEmpty()) bytes.size - 1 else bytes.size
+                val len = if (prev == '\r'.code && bytes.isNotEmpty()) bytes.size - 1 else bytes.size
                 return String(bytes, 0, len, Charsets.UTF_8)
             }
             buf.write(b)

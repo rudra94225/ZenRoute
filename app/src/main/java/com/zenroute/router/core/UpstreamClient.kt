@@ -147,8 +147,7 @@ object UpstreamClient {
         val action = if (stream) "streamGenerateContent?alt=sse&key=$apiKey" else "generateContent?key=$apiKey"
         val endpoint = "${spec.baseUrl.trimEnd('/')}/models/$model:$action"
 
-        val systemParts = messages.filter { it.role == "system" }.joinToString("
-") { it.content }
+        val systemParts = messages.filter { it.role == "system" }.joinToString("\n") { it.content }
         val contents = JSONArray()
         messages.filter { it.role != "system" }.forEach { msg ->
             val geminiRole = if (msg.role == "assistant") "model" else "user"
