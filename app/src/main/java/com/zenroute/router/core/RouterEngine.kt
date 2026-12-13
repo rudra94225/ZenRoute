@@ -7,6 +7,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
+private data class RouteCandidate(
+    val spec: ProviderSpec,
+    val modelId: String
+)
+
 class RouterEngine(
     private val appPrefs: AppPrefs,
     private val keyVault: KeyVault,
@@ -34,91 +39,209 @@ class RouterEngine(
         )
     }
 
+    /**
+     * Routes a chat request:
+     * 1) Explicit providerId + modelId if provided (or "providerId/modelId" from external OpenAI clients)
+     * 2) Otherwise user's active Provider + Model from Control Center / Chat
+     * 3) If Auto-Failover is enabled and primary hits 429/error, falls back through Favorite models,
+     *    then remaining healthy connected providers.
+     * 4) If a provider returns 404 (model not found), auto-syncs its live model list once and retries!
+     */
     suspend fun routeChat(
-        requestedModel: String,
+        requestedModel: String = "",
+        preferredProviderId: String? = null,
         messages: List<ChatMessage>,
         temperature: Double? = null,
         maxTokens: Int? = null,
         onStreamDelta: ((String) -> Unit)? = null
     ): RouteResult = withContext(Dispatchers.IO) {
         val settings = appPrefs.settings.value
-        val modelProfile = requestedModel.ifBlank { settings.defaultVirtualModel }
-        val candidates = registry.orderedCandidates(modelProfile, settings.strictPrivacyMode)
+        val connected = registry.connectedProviders(settings.strictPrivacyMode)
 
-        if (candidates.isEmpty()) {
+        if (connected.isEmpty()) {
             val reason = if (settings.strictPrivacyMode) {
-                "No privacy-safe providers have API keys configured. Add Groq, Cerebras, or SambaNova—or turn off Strict Privacy."
+                "No privacy-safe providers have API keys configured. Add Groq, Cerebras, NVIDIA NIM, Cloudflare, or SambaNova—or turn off Strict Privacy."
             } else {
-                "No API keys added yet. Open the Providers tab and paste at least one free API key."
+                "No API keys added yet. Open the Keys tab and paste at least one free API key."
             }
             throw IllegalStateException(reason)
         }
 
-        // Healthy candidates first, cooling-down candidates as last resort
-        val healthy = candidates.filterNot { cooldowns.isCoolingDown(it.id) }
-        val ordered = if (healthy.isNotEmpty()) healthy else candidates
+        val queue = buildCandidateQueue(
+            connected = connected,
+            settings = settings,
+            requestedModel = requestedModel.trim(),
+            preferredProviderId = preferredProviderId?.trim()?.takeIf { it.isNotEmpty() }
+        )
 
         var failovers = 0
         var lastError: Exception? = null
 
-        for (spec in ordered) {
+        for (candidate in queue) {
+            val spec = candidate.spec
             val apiKey = keyVault.getApiKey(spec.id) ?: continue
-            val concreteModel = registry.selectModelFor(spec, modelProfile)
+            val accountId = appPrefs.getAccountId(spec.id)
+            var modelToTry = candidate.modelId
             var streamedAnyToken = false
 
-            try {
-                val response = UpstreamClient.executeChat(
-                    spec = spec,
-                    apiKey = apiKey,
-                    model = concreteModel,
-                    messages = messages,
-                    temperature = temperature,
-                    maxTokens = maxTokens,
-                    onStreamDelta = if (onStreamDelta != null) { delta ->
-                        streamedAnyToken = true
-                        onStreamDelta(delta)
-                    } else null
-                )
+            // Try candidate (with one automatic live-model self-heal retry on HTTP 404)
+            var retriedAfterSync = false
+            while (true) {
+                try {
+                    val response = UpstreamClient.executeChat(
+                        spec = spec,
+                        apiKey = apiKey,
+                        accountId = accountId,
+                        model = modelToTry,
+                        messages = messages,
+                        temperature = temperature,
+                        maxTokens = maxTokens,
+                        onStreamDelta = if (onStreamDelta != null) { delta ->
+                            streamedAnyToken = true
+                            onStreamDelta(delta)
+                        } else null
+                    )
 
-                cooldowns.recordSuccess(spec.id, response.latencyMs, response.headers)
-                val served = totalServed.incrementAndGet()
-                val fCount = totalFailovers.addAndGet(failovers)
+                    cooldowns.recordSuccess(spec.id, response.latencyMs, response.headers)
+                    val served = totalServed.incrementAndGet()
+                    val fCount = totalFailovers.addAndGet(failovers)
 
-                _snapshot.value = _snapshot.value.copy(
-                    activeProviderName = spec.name,
-                    lastLatencyMs = response.latencyMs,
-                    totalRequestsServed = served,
-                    totalFailovers = fCount,
-                    recentLog = "${spec.name} • ${response.latencyMs}ms" +
-                        if (failovers > 0) " (failover x$failovers)" else ""
-                )
+                    _snapshot.value = _snapshot.value.copy(
+                        activeProviderName = spec.name,
+                        activeModelName = modelToTry,
+                        lastLatencyMs = response.latencyMs,
+                        totalRequestsServed = served,
+                        totalFailovers = fCount,
+                        recentLog = "${spec.name} • $modelToTry • ${response.latencyMs}ms" +
+                            if (failovers > 0) " (failover x$failovers)" else ""
+                    )
 
-                return@withContext RouteResult(
-                    content = response.text,
-                    providerId = spec.id,
-                    providerName = spec.name,
-                    modelUsed = concreteModel,
-                    latencyMs = response.latencyMs,
-                    failoverCount = failovers
-                )
-            } catch (httpEx: UpstreamHttpException) {
-                cooldowns.recordRateLimitOrFailure(spec.id, httpEx.code, httpEx.headers, httpEx.message)
-                lastError = httpEx
-                failovers++
-                _snapshot.value = _snapshot.value.copy(
-                    recentLog = "${spec.name} HTTP ${httpEx.code} → switching provider..."
-                )
-                if (streamedAnyToken) throw httpEx
-            } catch (ex: Exception) {
-                cooldowns.recordRateLimitOrFailure(spec.id, 503, emptyMap(), ex.message ?: "Network error")
-                lastError = ex
-                failovers++
-                if (streamedAnyToken) throw ex
+                    return@withContext RouteResult(
+                        content = response.text,
+                        providerId = spec.id,
+                        providerName = spec.name,
+                        modelUsed = modelToTry,
+                        latencyMs = response.latencyMs,
+                        failoverCount = failovers
+                    )
+                } catch (httpEx: UpstreamHttpException) {
+                    // Self-heal on 404 (model not found / deprecated) by fetching live models once
+                    if (httpEx.code == 404 && !retriedAfterSync && !streamedAnyToken) {
+                        retriedAfterSync = true
+                        val syncRes = registry.syncModelsForProvider(spec.id)
+                        cooldowns.refresh()
+                        val liveModels = syncRes.getOrNull().orEmpty()
+                        val replacement = liveModels.firstOrNull { it != modelToTry }
+                        if (!replacement.isNullOrBlank()) {
+                            modelToTry = replacement
+                            _snapshot.value = _snapshot.value.copy(
+                                recentLog = "${spec.name} synced live model → $replacement"
+                            )
+                            continue
+                        }
+                    }
+
+                    cooldowns.recordRateLimitOrFailure(spec.id, httpEx.code, httpEx.headers, httpEx.message)
+                    lastError = httpEx
+                    failovers++
+                    _snapshot.value = _snapshot.value.copy(
+                        recentLog = "${spec.name} HTTP ${httpEx.code} → switching..."
+                    )
+                    if (streamedAnyToken) throw httpEx
+                    break
+                } catch (ex: Exception) {
+                    cooldowns.recordRateLimitOrFailure(spec.id, 503, emptyMap(), ex.message ?: "Network error")
+                    lastError = ex
+                    failovers++
+                    if (streamedAnyToken) throw ex
+                    break
+                }
             }
         }
 
         throw IllegalStateException(
-            "All configured providers failed or hit rate limits. Last error: ${lastError?.message ?: "Unknown"}"
+            "Request failed across configured providers. Last error: ${lastError?.message ?: "Unknown"}"
         )
+    }
+
+    private fun buildCandidateQueue(
+        connected: List<ProviderSpec>,
+        settings: RouterSettings,
+        requestedModel: String,
+        preferredProviderId: String?
+    ): List<RouteCandidate> {
+        val byId = connected.associateBy { it.id }
+        val result = ArrayList<RouteCandidate>()
+        val seen = HashSet<String>()
+
+        fun addCandidate(spec: ProviderSpec?, modelId: String?) {
+            if (spec == null) return
+            val resolvedModel = modelId?.takeIf { it.isNotBlank() }
+                ?: registry.getModelsFor(spec.id).firstOrNull()
+                ?: spec.fallbackModels.firstOrNull()
+                ?: return
+            val key = "${spec.id}::$resolvedModel"
+            if (seen.add(key)) {
+                result.add(RouteCandidate(spec, resolvedModel))
+            }
+        }
+
+        // 1. Parse explicit "providerId/modelId" format from external OpenAI clients (e.g. groq/llama-3.1-8b-instant)
+        val slashIdx = requestedModel.indexOf('/')
+        if (preferredProviderId == null && slashIdx > 0) {
+            val prefix = requestedModel.substring(0, slashIdx)
+            val rest = requestedModel.substring(slashIdx + 1)
+            val matchedProvider = byId[prefix]
+            if (matchedProvider != null && rest.isNotBlank()) {
+                addCandidate(matchedProvider, rest)
+            }
+        }
+
+        // 2. Explicit preferredProviderId + requestedModel
+        if (preferredProviderId != null) {
+            val spec = byId[preferredProviderId]
+            addCandidate(spec, requestedModel)
+        } else if (requestedModel.isNotBlank() && requestedModel != "auto" && result.isEmpty()) {
+            // Check if requestedModel matches a known model on the selected provider or any connected provider
+            val selSpec = byId[settings.selectedProviderId]
+            if (selSpec != null && requestedModel in registry.getModelsFor(selSpec.id)) {
+                addCandidate(selSpec, requestedModel)
+            } else {
+                val owner = connected.firstOrNull { requestedModel in registry.getModelsFor(it.id) }
+                if (owner != null) {
+                    addCandidate(owner, requestedModel)
+                } else {
+                    addCandidate(selSpec ?: connected.first(), settings.selectedModelId)
+                }
+            }
+        }
+
+        // 3. Active Control Center selection
+        if (result.isEmpty()) {
+            val activeSpec = byId[settings.selectedProviderId] ?: connected.first()
+            val activeModel = if (activeSpec.id == settings.selectedProviderId) settings.selectedModelId else ""
+            addCandidate(activeSpec, activeModel)
+        }
+
+        // If user disabled Auto-Failover, stop after primary choice
+        if (!settings.autoFailoverEnabled) {
+            return result
+        }
+
+        // 4. Add user's Favorite models as priority failover targets (healthy first)
+        val favHealthy = settings.favorites.filter { byId.containsKey(it.providerId) && !cooldowns.isCoolingDown(it.providerId) }
+        val favCooling = settings.favorites.filter { byId.containsKey(it.providerId) && cooldowns.isCoolingDown(it.providerId) }
+        (favHealthy + favCooling).forEach { fav ->
+            addCandidate(byId[fav.providerId], fav.modelId)
+        }
+
+        // 5. Add remaining connected providers (healthy first, then cooling-down)
+        val restHealthy = connected.filterNot { cooldowns.isCoolingDown(it.id) }
+        val restCooling = connected.filter { cooldowns.isCoolingDown(it.id) }
+        (restHealthy + restCooling).forEach { spec ->
+            addCandidate(spec, registry.getModelsFor(spec.id).firstOrNull())
+        }
+
+        return result
     }
 }

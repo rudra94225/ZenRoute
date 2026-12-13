@@ -25,12 +25,15 @@ class CooldownManager(
 
     fun refresh() {
         val now = System.currentTimeMillis()
+        val syncing = registry.syncingIds.value
         _states.value = registry.providers.value.map { spec ->
             val until = cooldownUntil[spec.id] ?: 0L
             val activeUntil = if (until > now) until else 0L
             ProviderRuntimeState(
                 spec = spec,
-                hasKey = keyVault.hasApiKey(spec.id),
+                hasKey = registry.hasValidCredentials(spec),
+                availableModels = registry.getModelsFor(spec.id),
+                isSyncingModels = spec.id in syncing,
                 cooldownUntilMs = activeUntil,
                 cooldownTotalMs = if (activeUntil > 0L) (cooldownDuration[spec.id] ?: 60_000L) else 0L,
                 remainingRequests = remainingReqs[spec.id],
@@ -66,7 +69,7 @@ class CooldownManager(
         val durationMs = parseCooldownMs(httpCode, headers)
         cooldownDuration[providerId] = durationMs
         cooldownUntil[providerId] = System.currentTimeMillis() + durationMs
-        lastErrors[providerId] = "HTTP $httpCode: ${errorSummary.take(64)}"
+        lastErrors[providerId] = "HTTP $httpCode: ${errorSummary.take(72)}"
         if (httpCode == 429) {
             remainingReqs[providerId] = 0
         }
@@ -94,7 +97,7 @@ class CooldownManager(
         return when (httpCode) {
             429 -> 60_000L
             401, 403 -> 300_000L
-            else -> 25_000L
+            else -> 20_000L
         }
     }
 

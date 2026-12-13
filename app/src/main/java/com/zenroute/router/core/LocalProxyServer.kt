@@ -77,7 +77,7 @@ class LocalProxyServer(
     }
 
     private suspend fun handleClient(socket: Socket, lanEnabled: Boolean) {
-        socket.soTimeout = 45_000
+        socket.soTimeout = 60_000
         socket.use { client ->
             val input = BufferedInputStream(client.getInputStream())
             val output = BufferedOutputStream(client.getOutputStream())
@@ -110,7 +110,6 @@ class LocalProxyServer(
                 ByteArray(0)
             }
 
-            // Enforce Bearer token auth whenever LAN mode is active or an Authorization header is sent
             val localToken = keyVault.getOrCreateLocalToken()
             val authHeader = headers["authorization"]?.removePrefix("Bearer ")?.trim()
             val isLoopback = client.inetAddress.isLoopbackAddress
@@ -127,6 +126,7 @@ class LocalProxyServer(
                         put("status", "ok")
                         put("app", "ZenRoute")
                         put("active_provider", snap.activeProviderName)
+                        put("active_model", snap.activeModelName)
                         put("served", snap.totalRequestsServed)
                     }.toString()
                     writeJsonResponse(output, 200, "OK", json)
@@ -134,19 +134,19 @@ class LocalProxyServer(
 
                 method == "GET" && path == "/v1/models" -> {
                     val models = JSONArray()
-                    listOf("auto-fast", "auto-smart", "auto-code").forEach { id ->
-                        models.put(JSONObject().apply {
-                            put("id", id)
-                            put("object", "model")
-                            put("owned_by", "zenroute")
-                        })
-                    }
-                    routerEngine.registry.providers.value.forEach { p ->
-                        models.put(JSONObject().apply {
-                            put("id", "${p.id}/${p.smartModel}")
-                            put("object", "model")
-                            put("owned_by", p.id)
-                        })
+                    models.put(JSONObject().apply {
+                        put("id", "auto")
+                        put("object", "model")
+                        put("owned_by", "zenroute")
+                    })
+                    routerEngine.registry.connectedProviders().forEach { p ->
+                        routerEngine.registry.getModelsFor(p.id).forEach { m ->
+                            models.put(JSONObject().apply {
+                                put("id", "${p.id}/$m")
+                                put("object", "model")
+                                put("owned_by", p.id)
+                            })
+                        }
                     }
                     val resp = JSONObject().apply {
                         put("object", "list")
@@ -170,7 +170,7 @@ class LocalProxyServer(
     private suspend fun handleChatCompletions(rawBody: String, output: BufferedOutputStream) {
         try {
             val req = JSONObject(rawBody)
-            val model = req.optString("model", "auto-fast")
+            val model = req.optString("model", "auto")
             val stream = req.optBoolean("stream", false)
             val temperature = if (req.has("temperature")) req.optDouble("temperature") else null
             val maxTokens = if (req.has("max_tokens")) req.optInt("max_tokens") else null

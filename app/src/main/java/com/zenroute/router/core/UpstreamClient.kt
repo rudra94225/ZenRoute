@@ -23,9 +23,185 @@ data class UpstreamResponse(
 
 object UpstreamClient {
 
+    private val NON_CHAT_KEYWORDS = listOf(
+        "whisper", "tts", "audio", "speech", "embed", "embedding",
+        "moderation", "dall-e", "flux", "stable-diffusion", "sdxl",
+        "rerank", "bge-", "e5-", "guard", "transcribe", "imagen",
+        "veo-", "lyria", "aqa", "text-bison", "chat-bison", "learnlm"
+    )
+
+    fun resolveBaseUrl(spec: ProviderSpec, accountId: String): String {
+        return spec.baseUrl.replace("{account_id}", accountId.trim()).trimEnd('/')
+    }
+
+    /**
+     * Queries the provider's live catalog so only models accessible with the user's API key show up.
+     */
+    fun fetchAvailableModels(
+        spec: ProviderSpec,
+        apiKey: String,
+        accountId: String = ""
+    ): List<String> {
+        return when (spec.protocol) {
+            ProviderProtocol.GEMINI_NATIVE -> fetchGeminiModels(spec, apiKey)
+            ProviderProtocol.CLOUDFLARE_WORKERS -> fetchCloudflareModels(apiKey, accountId)
+            ProviderProtocol.OPENAI_COMPATIBLE -> fetchOpenAiCompatibleModels(spec, apiKey)
+        }
+    }
+
+    private fun fetchOpenAiCompatibleModels(spec: ProviderSpec, apiKey: String): List<String> {
+        val urlStr = spec.modelsUrl ?: "${spec.baseUrl.trimEnd('/')}/models"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            setRequestProperty("Accept", "application/json")
+            if (spec.id == "openrouter") {
+                setRequestProperty("HTTP-Referer", "https://github.com/zenroute")
+                setRequestProperty("X-Title", "ZenRoute Android Router")
+            }
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
+                throw UpstreamHttpException(code, emptyMap(), err.ifBlank { "HTTP $code fetching models" })
+            }
+            val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            val discovered = LinkedHashSet<String>()
+            if (spec.filterFreeOnly && spec.id == "openrouter") {
+                discovered.add("openrouter/free")
+            }
+
+            if (raw.startsWith("[")) {
+                // Top-level array (e.g. GitHub Models catalog)
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", obj.optString("name", "")).trim()
+                    if (isUsableChatModel(id, spec, obj)) discovered.add(id)
+                }
+            } else {
+                val root = JSONObject(raw)
+                val arr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", obj.optString("name", "")).trim()
+                    if (isUsableChatModel(id, spec, obj)) discovered.add(id)
+                }
+            }
+            return discovered.toList().sortedWith(
+                compareBy<String>(
+                    { if (it == "openrouter/free") 0 else 1 },
+                    { if (it.contains("deepseek", ignoreCase = true) || it.contains("llama", ignoreCase = true) || it.contains("flash", ignoreCase = true)) 0 else 1 },
+                    { it.lowercase() }
+                )
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchGeminiModels(spec: ProviderSpec, apiKey: String): List<String> {
+        val urlStr = "${spec.baseUrl.trimEnd('/')}/models?key=$apiKey&pageSize=100"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
+                throw UpstreamHttpException(code, emptyMap(), err.ifBlank { "HTTP $code fetching Gemini models" })
+            }
+            val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val arr = JSONObject(raw).optJSONArray("models") ?: JSONArray()
+            val out = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsChat = false
+                for (j in 0 until methods.length()) {
+                    if (methods.optString(j) == "generateContent") {
+                        supportsChat = true
+                        break
+                    }
+                }
+                if (!supportsChat) continue
+                val id = obj.optString("name", "").removePrefix("models/").trim()
+                if (id.isNotBlank() && !isNonChatId(id)) {
+                    out.add(id)
+                }
+            }
+            return out.toList().sortedByDescending { it }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchCloudflareModels(apiKey: String, accountId: String): List<String> {
+        val acct = accountId.trim()
+        val urlStr = "https://api.cloudflare.com/client/v4/accounts/$acct/ai/models/search?task=Text%20Generation&per_page=100"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
+                throw UpstreamHttpException(code, emptyMap(), err.ifBlank { "HTTP $code fetching Cloudflare models" })
+            }
+            val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val arr = JSONObject(raw).optJSONArray("result") ?: JSONArray()
+            val out = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name", "").trim()
+                if (name.startsWith("@cf/") && !isNonChatId(name)) {
+                    out.add(name)
+                }
+            }
+            return out.toList().sorted()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun isUsableChatModel(id: String, spec: ProviderSpec, obj: JSONObject): Boolean {
+        if (id.isBlank()) return false
+        if (isNonChatId(id)) return false
+        // Skip models explicitly marked inactive
+        if (obj.has("active") && !obj.optBoolean("active", true)) return false
+        // OpenRouter: keep only :free models or zero-priced models
+        if (spec.filterFreeOnly) {
+            if (id.endsWith(":free") || id == "openrouter/free") return true
+            val pricing = obj.optJSONObject("pricing")
+            if (pricing != null) {
+                val p = pricing.optString("prompt", "")
+                val c = pricing.optString("completion", "")
+                if (p == "0" && c == "0") return true
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun isNonChatId(id: String): Boolean {
+        val low = id.lowercase()
+        return NON_CHAT_KEYWORDS.any { low.contains(it) }
+    }
+
     fun executeChat(
         spec: ProviderSpec,
         apiKey: String,
+        accountId: String,
         model: String,
         messages: List<ChatMessage>,
         temperature: Double?,
@@ -33,8 +209,9 @@ object UpstreamClient {
         onStreamDelta: ((String) -> Unit)? = null
     ): UpstreamResponse {
         return when (spec.protocol) {
-            ProviderProtocol.OPENAI_COMPATIBLE -> executeOpenAiCompatible(
-                spec, apiKey, model, messages, temperature, maxTokens, onStreamDelta
+            ProviderProtocol.OPENAI_COMPATIBLE,
+            ProviderProtocol.CLOUDFLARE_WORKERS -> executeOpenAiCompatible(
+                spec, apiKey, accountId, model, messages, temperature, maxTokens, onStreamDelta
             )
             ProviderProtocol.GEMINI_NATIVE -> executeGeminiNative(
                 spec, apiKey, model, messages, temperature, maxTokens, onStreamDelta
@@ -45,6 +222,7 @@ object UpstreamClient {
     private fun executeOpenAiCompatible(
         spec: ProviderSpec,
         apiKey: String,
+        accountId: String,
         model: String,
         messages: List<ChatMessage>,
         temperature: Double?,
@@ -52,11 +230,16 @@ object UpstreamClient {
         onStreamDelta: ((String) -> Unit)?
     ): UpstreamResponse {
         val stream = onStreamDelta != null
-        val endpoint = "${spec.baseUrl.trimEnd('/')}/chat/completions"
+        val base = resolveBaseUrl(spec, accountId)
+        val endpoint = "$base/chat/completions"
         val body = JSONObject().apply {
             put("model", model)
             put("stream", stream)
-            if (temperature != null) put("temperature", temperature)
+            if (temperature != null) {
+                // Z.ai rejects temperature == 0.0
+                val safeTemp = if (spec.id == "zai") temperature.coerceIn(0.05, 0.99) else temperature
+                put("temperature", safeTemp)
+            }
             if (maxTokens != null) put("max_tokens", maxTokens)
             val arr = JSONArray()
             messages.forEach { m ->
@@ -72,7 +255,7 @@ object UpstreamClient {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
-            readTimeout = 45_000
+            readTimeout = 60_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Authorization", "Bearer $apiKey")
@@ -180,7 +363,7 @@ object UpstreamClient {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
-            readTimeout = 45_000
+            readTimeout = 60_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
         }
@@ -243,7 +426,10 @@ object UpstreamClient {
             val choices = obj.optJSONArray("choices") ?: return null
             if (choices.length() == 0) return null
             val delta = choices.getJSONObject(0).optJSONObject("delta") ?: return null
-            if (delta.isNull("content")) null else delta.optString("content", "")
+            val content = if (delta.isNull("content")) "" else delta.optString("content", "")
+            if (content.isNotEmpty()) content
+            else if (!delta.isNull("reasoning_content")) delta.optString("reasoning_content", "")
+            else null
         } catch (_: Exception) {
             null
         }
@@ -255,7 +441,8 @@ object UpstreamClient {
             val choices = obj.optJSONArray("choices") ?: return ""
             if (choices.length() == 0) return ""
             val msg = choices.getJSONObject(0).optJSONObject("message") ?: return ""
-            msg.optString("content", "")
+            val content = msg.optString("content", "")
+            if (content.isNotBlank()) content else msg.optString("reasoning_content", "")
         } catch (_: Exception) {
             ""
         }

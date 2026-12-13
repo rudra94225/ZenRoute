@@ -2,18 +2,31 @@ package com.zenroute.router.core
 
 enum class ProviderProtocol {
     OPENAI_COMPATIBLE,
-    GEMINI_NATIVE
+    GEMINI_NATIVE,
+    CLOUDFLARE_WORKERS
 }
+
+enum class FavoriteToggleResult {
+    ADDED,
+    REMOVED,
+    LIMIT_REACHED
+}
+
+data class FavoriteModel(
+    val providerId: String,
+    val modelId: String
+)
 
 data class ProviderSpec(
     val id: String,
     val name: String,
     val tagline: String,
     val baseUrl: String,
+    val modelsUrl: String? = null,
     val protocol: ProviderProtocol,
-    val fastModel: String,
-    val smartModel: String,
-    val codeModel: String,
+    val requiresAccountId: Boolean = false,
+    val filterFreeOnly: Boolean = false,
+    val fallbackModels: List<String>,
     val strictPrivacySafe: Boolean,
     val freeTierNote: String,
     val consoleUrl: String,
@@ -24,6 +37,8 @@ data class ProviderSpec(
 data class ProviderRuntimeState(
     val spec: ProviderSpec,
     val hasKey: Boolean,
+    val availableModels: List<String> = emptyList(),
+    val isSyncingModels: Boolean = false,
     val cooldownUntilMs: Long = 0L,
     val cooldownTotalMs: Long = 0L,
     val remainingRequests: Int? = null,
@@ -63,6 +78,7 @@ data class RouterLiveSnapshot(
     val port: Int = 8080,
     val lanEnabled: Boolean = false,
     val activeProviderName: String = "Standby",
+    val activeModelName: String = "",
     val lastLatencyMs: Long = 0L,
     val totalRequestsServed: Int = 0,
     val totalFailovers: Int = 0,
