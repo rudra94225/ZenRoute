@@ -3,6 +3,7 @@ package com.zenroute.router.ui.screens
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -34,13 +37,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zenroute.router.ZenRouteApp
 import com.zenroute.router.core.ChatMessage
+import com.zenroute.router.core.ProviderSpec
 import com.zenroute.router.ui.components.ExpressiveSurface
+import com.zenroute.router.ui.components.ModelPickerDialog
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
 import com.zenroute.router.ui.theme.ZenIcons
@@ -62,10 +69,20 @@ fun ChatScreen(app: ZenRouteApp) {
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val settings by app.appPrefs.settings.collectAsState()
+    val providerStates by app.cooldownManager.states.collectAsState()
 
-    var selectedModel by remember(settings.defaultVirtualModel) {
-        mutableStateOf(settings.defaultVirtualModel)
-    }
+    val connectedStates = providerStates.filter { it.hasKey }
+    val activeState = connectedStates.firstOrNull { it.spec.id == settings.selectedProviderId }
+        ?: connectedStates.firstOrNull()
+    val activeModel = if (activeState != null) {
+        settings.selectedModelId.takeIf { it.isNotBlank() && it in activeState.availableModels }
+            ?: activeState.availableModels.firstOrNull().orEmpty()
+    } else ""
+
+    val connectedIds = connectedStates.map { it.spec.id }.toSet()
+    val validFavorites = settings.favorites.filter { it.providerId in connectedIds }
+
+    var pickerProvider by remember { mutableStateOf<ProviderSpec?>(null) }
     var draft by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
     val bubbles = remember { mutableStateListOf<UiChatBubble>() }
@@ -85,12 +102,12 @@ fun ChatScreen(app: ZenRouteApp) {
             .imePadding()
             .padding(bottom = 96.dp)
     ) {
-        // Header + Profile selector chips
+        // Header + Direct Provider & Model Controls + Favorites
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = ConcentricTokens.ScreenHorizontalPad, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = ConcentricTokens.ScreenHorizontalPad, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -99,7 +116,7 @@ fun ChatScreen(app: ZenRouteApp) {
             ) {
                 Column {
                     Text(
-                        text = "DIRECT FAILOVER PLAYGROUND",
+                        text = "LIVE PROVIDER & MODEL CHAT",
                         style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
                     )
                     Text(text = "Playground", style = ZenType.DisplayHero)
@@ -115,26 +132,129 @@ fun ChatScreen(app: ZenRouteApp) {
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("auto-fast", "auto-smart", "auto-code").forEach { profile ->
-                    val active = selectedModel == profile
-                    Box(
+            // Favorites Quick-Switch Strip
+            if (validFavorites.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    validFavorites.forEach { fav ->
+                        val isCurrent = activeState?.spec?.id == fav.providerId && activeModel == fav.modelId
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                .background(
+                                    if (isCurrent) ZenColors.AccentAmber.copy(alpha = 0.2f)
+                                    else ZenColors.SurfaceCard
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isCurrent) ZenColors.AccentAmber.copy(alpha = 0.6f)
+                                    else ZenColors.HairlineMid,
+                                    RoundedCornerShape(ConcentricTokens.ChipRadius)
+                                )
+                                .tactilePress {
+                                    app.appPrefs.setActiveSelection(fav.providerId, fav.modelId)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = ZenIcons.StarFilled,
+                                contentDescription = null,
+                                tint = ZenColors.AccentAmber,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = fav.modelId.substringAfterLast('/'),
+                                style = ZenType.MonoBadge.copy(
+                                    color = if (isCurrent) ZenColors.AccentAmber else ZenColors.TextPrimary
+                                ),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Connected Providers Row
+            if (connectedStates.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    connectedStates.forEach { st ->
+                        val active = activeState?.spec?.id == st.spec.id
+                        val accent = Color(st.spec.accentHex)
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                .background(if (active) accent.copy(alpha = 0.18f) else ZenColors.SurfaceCard)
+                                .border(
+                                    1.dp,
+                                    if (active) accent.copy(alpha = 0.55f) else ZenColors.HairlineMid,
+                                    RoundedCornerShape(ConcentricTokens.ChipRadius)
+                                )
+                                .tactilePress {
+                                    app.appPrefs.setActiveSelection(
+                                        st.spec.id,
+                                        st.availableModels.firstOrNull().orEmpty()
+                                    )
+                                }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(accent)
+                            )
+                            Text(
+                                text = st.spec.name,
+                                style = ZenType.MicroLabel.copy(
+                                    color = if (active) ZenColors.TextPrimary else ZenColors.TextSecondary
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Tappable Model Picker Pill for Current Provider
+                if (activeState != null) {
+                    Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
-                            .background(if (active) ZenColors.AccentMintContainer else ZenColors.SurfaceCard)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                            .background(ZenColors.SurfaceCard)
                             .border(
                                 1.dp,
-                                if (active) ZenColors.AccentMint.copy(alpha = 0.45f) else ZenColors.HairlineMid,
-                                RoundedCornerShape(ConcentricTokens.ChipRadius)
+                                ZenColors.HairlineTop,
+                                RoundedCornerShape(ConcentricTokens.InnerCardRadius)
                             )
-                            .tactilePress { selectedModel = profile }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .tactilePress { pickerProvider = activeState.spec }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = profile,
-                            style = ZenType.MonoBadge.copy(
-                                color = if (active) ZenColors.AccentMint else ZenColors.TextSecondary
-                            )
+                            text = "${activeState.spec.name} / ${activeModel.ifBlank { "Pick model" }}",
+                            style = ZenType.MonoBadge.copy(color = ZenColors.AccentMint),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = ZenIcons.ChevronDown,
+                            contentDescription = "Switch Model",
+                            tint = ZenColors.TextSecondary,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
@@ -157,9 +277,9 @@ fun ChatScreen(app: ZenRouteApp) {
                 item {
                     ExpressiveSurface(modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Test automatic failover live", style = ZenType.CardTitle)
+                            Text("Pick any provider & live model", style = ZenType.CardTitle)
                             Text(
-                                "Send a prompt below. ZenRoute streams from your fastest healthy free key and automatically switches if a 429 rate limit triggers.",
+                                "Switch providers above, tap the model bar to choose or star favorites (max 2 per provider), and chat directly—no need to turn on START :8080.",
                                 style = ZenType.Body
                             )
                         }
@@ -191,7 +311,13 @@ fun ChatScreen(app: ZenRouteApp) {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(text = bubble.meta, style = ZenType.MonoBadge)
+                                    Text(
+                                        text = bubble.meta,
+                                        style = ZenType.MonoBadge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                     Icon(
                                         imageVector = ZenIcons.Copy,
                                         contentDescription = "Copy",
@@ -222,7 +348,15 @@ fun ChatScreen(app: ZenRouteApp) {
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
-                placeholder = { Text("Ask anything via $selectedModel...", style = ZenType.Body) },
+                placeholder = {
+                    Text(
+                        if (activeModel.isNotBlank()) "Ask ${activeModel.substringAfterLast('/')}..."
+                        else "Add a free API key in Keys first...",
+                        style = ZenType.Body,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 maxLines = 4,
                 shape = RoundedCornerShape(22.dp),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -255,11 +389,15 @@ fun ChatScreen(app: ZenRouteApp) {
                             .takeLast(12)
                             .map { ChatMessage(it.role, it.content) }
 
+                        val targetProvider = activeState?.spec?.id
+                        val targetModel = activeModel
+
                         scope.launch {
                             try {
                                 val sb = StringBuilder()
                                 val res = app.routerEngine.routeChat(
-                                    requestedModel = selectedModel,
+                                    requestedModel = targetModel,
+                                    preferredProviderId = targetProvider,
                                     messages = history,
                                     onStreamDelta = { delta ->
                                         val latest = synchronized(sb) {
@@ -282,7 +420,7 @@ fun ChatScreen(app: ZenRouteApp) {
                                     val failoverTag = if (res.failoverCount > 0) " • failover x${res.failoverCount}" else ""
                                     bubbles[idx] = bubbles[idx].copy(
                                         content = res.content,
-                                        meta = "${res.providerName} • ${res.latencyMs}ms$failoverTag"
+                                        meta = "${res.providerName} • ${res.modelUsed.substringAfterLast('/')} • ${res.latencyMs}ms$failoverTag"
                                     )
                                 }
                             } catch (e: Exception) {
@@ -308,5 +446,18 @@ fun ChatScreen(app: ZenRouteApp) {
                 )
             }
         }
+    }
+
+    pickerProvider?.let { prov ->
+        val currentSel = if (settings.selectedProviderId == prov.id) settings.selectedModelId else ""
+        ModelPickerDialog(
+            app = app,
+            provider = prov,
+            selectedModelId = currentSel,
+            onSelectModel = { modelId ->
+                app.appPrefs.setActiveSelection(prov.id, modelId)
+            },
+            onDismiss = { pickerProvider = null }
+        )
     }
 }

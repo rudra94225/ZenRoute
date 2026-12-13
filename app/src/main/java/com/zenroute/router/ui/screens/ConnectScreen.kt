@@ -56,7 +56,12 @@ fun ConnectScreen(app: ZenRouteApp) {
         if (settings.lanEnabled) NetworkUtils.getLocalIpv4Address() else "127.0.0.1"
     }
     val baseUrl = "http://$ip:${settings.port}/v1"
-    val qrPayload = """{"base_url":"$baseUrl","api_key":"$localToken","model":"${settings.defaultVirtualModel}"}"""
+    val activeModelTag = if (settings.selectedProviderId.isNotBlank() && settings.selectedModelId.isNotBlank()) {
+        "${settings.selectedProviderId}/${settings.selectedModelId}"
+    } else {
+        "auto"
+    }
+    val qrPayload = """{"base_url":"$baseUrl","api_key":"$localToken","model":"$activeModelTag"}"""
 
     fun copyText(label: String, value: String) {
         clipboard.setText(AnnotatedString(value))
@@ -79,7 +84,7 @@ fun ConnectScreen(app: ZenRouteApp) {
         item {
             Column(modifier = Modifier.staggeredEntrance(0)) {
                 Text(
-                    text = "OPENAI-COMPATIBLE GATEWAY",
+                    text = "OPTIONAL EXTERNAL CLIENT GATEWAY",
                     style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
                 )
                 Text(text = "Connect Clients", style = ZenType.DisplayHero)
@@ -104,9 +109,9 @@ fun ConnectScreen(app: ZenRouteApp) {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Pocket LAN / Hotspot Mode", style = ZenType.CardTitle)
+                            Text("Pocket LAN / Hotspot Mode (Optional)", style = ZenType.CardTitle)
                             Text(
-                                "Bind to 0.0.0.0:${settings.port} with Bearer key protection so your laptop can use this phone as an AI router.",
+                                "Leave OFF if you only use ZenRoute on this phone. Turn ON only to let a laptop on your hotspot/Wi-Fi use this phone's keys.",
                                 style = ZenType.Body
                             )
                         }
@@ -167,7 +172,7 @@ fun ConnectScreen(app: ZenRouteApp) {
                 curl $baseUrl/chat/completions \
                   -H "Authorization: Bearer $localToken" \
                   -H "Content-Type: application/json" \
-                  -d '{"model":"auto-fast","messages":[{"role":"user","content":"Hi"}]}'
+                  -d '{"model":"$activeModelTag","messages":[{"role":"user","content":"Hi"}]}'
             """.trimIndent()
 
             ExpressiveSurface(
@@ -214,7 +219,7 @@ fun ConnectScreen(app: ZenRouteApp) {
                     Text(
                         text = "• Quick Settings Tile: Edit your notification shade and drag 'ZenRoute' in for one-tap ON/OFF.\n" +
                             "• Highlight-Anywhere AI: Select text in Chrome, PDFs, or Notes and tap 'Ask ZenRoute AI'.\n" +
-                            "• MacroDroid / Tasker Broadcast: Send intent action 'com.zenroute.router.ACTION_PROMPT' with string extra 'prompt', listen to 'com.zenroute.router.ACTION_RESPONSE'.",
+                            "• MacroDroid / Tasker Broadcast (Optional): Send intent action 'com.zenroute.router.ACTION_PROMPT' with string extra 'prompt', listen to 'com.zenroute.router.ACTION_RESPONSE'.",
                         style = ZenType.Body
                     )
                 }
