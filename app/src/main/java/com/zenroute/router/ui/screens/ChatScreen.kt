@@ -705,7 +705,7 @@ fun ChatScreen(
             }
 
             // Floating Scroll-to-Bottom Button
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = showScrollDown,
                 enter = fadeIn() + scaleIn(),
                 exit = fadeOut() + scaleOut(),
