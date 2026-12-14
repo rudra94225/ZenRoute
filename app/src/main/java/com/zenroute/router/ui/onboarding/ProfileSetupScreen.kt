@@ -7,10 +7,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -60,8 +60,9 @@ fun ProfileSetupScreen(
 
     val cleanUser = username.trim()
     val cleanEmail = email.trim()
-    val isEmailValid = cleanEmail.contains("@") && cleanEmail.substringAfter("@").contains(".")
-    val canProceed = cleanUser.isNotEmpty() && isEmailValid
+    val isEmailEmptyOrValid = cleanEmail.isEmpty() ||
+        (cleanEmail.contains("@") && cleanEmail.substringAfter("@").contains("."))
+    val canProceed = cleanUser.isNotEmpty() && isEmailEmptyOrValid
 
     val ctaBg by animateColorAsState(
         targetValue = if (canProceed) ZenColors.AccentMint else ZenColors.SurfaceCardHigh,
@@ -81,184 +82,208 @@ fun ProfileSetupScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = ConcentricTokens.ScreenHorizontalPad, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        // Step Progress Header
-        Row(
+        // Scrollable content body
+        Column(
             modifier = Modifier
+                .weight(1f)
                 .fillMaxWidth()
-                .staggeredEntrance(0),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = ConcentricTokens.ScreenHorizontalPad, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredEntrance(0),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(ZenColors.AccentMintContainer)
-                        .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), CircleShape),
-                    contentAlignment = Alignment.Center
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = ZenIcons.Pulse,
-                        contentDescription = null,
-                        tint = ZenColors.AccentMint,
-                        modifier = Modifier.size(14.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(ZenColors.AccentMintContainer)
+                            .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = ZenIcons.Pulse,
+                            contentDescription = null,
+                            tint = ZenColors.AccentMint,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Text(
+                        text = "STEP 1 OF 3",
+                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
                     )
                 }
-                Text(
-                    text = "LOCAL WORKSPACE",
-                    style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
-                )
-            }
-            Text(
-                text = "STEP 1 OF 3",
-                style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary)
-            )
-        }
 
-        Column(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.staggeredEntrance(1)
-        ) {
-            Text(text = "Welcome to ZenRoute", style = ZenType.DisplayHero)
-            Text(
-                text = "Turn your phone into a zero-bloat AI router. Pick a local handle and email to label your workspace and encrypted backups.",
-                style = ZenType.Body
-            )
-        }
-
-        ExpressiveSurface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .staggeredEntrance(2),
-            cornerRadius = ConcentricTokens.HeroCardRadius,
-            contentPadding = 20.dp,
-            accentGlow = if (canProceed) ZenColors.AccentMint else null
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text(text = "YOUR IDENTITY", style = ZenType.MicroLabel)
-
-                val fieldColors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = ZenColors.AccentMint,
-                    unfocusedBorderColor = ZenColors.HairlineMid,
-                    focusedTextColor = ZenColors.TextPrimary,
-                    unfocusedTextColor = ZenColors.TextPrimary,
-                    cursorColor = ZenColors.AccentMint,
-                    focusedContainerColor = ZenColors.SurfaceLowest,
-                    unfocusedContainerColor = ZenColors.SurfaceLowest
-                )
-
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("Username", style = ZenType.Body) },
-                    placeholder = { Text("e.g. ayush", style = ZenType.Body) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(
-                        onNext = { focusManager.moveFocus(FocusDirection.Down) }
-                    ),
-                    trailingIcon = if (cleanUser.isNotEmpty()) {
-                        {
-                            Icon(
-                                imageVector = ZenIcons.Check,
-                                contentDescription = "Valid username",
-                                tint = ZenColors.AccentMint,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    } else null,
-                    shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = email,
-                    onValueChange = { email = it },
-                    label = { Text("Email", style = ZenType.Body) },
-                    placeholder = { Text("you@example.com", style = ZenType.Body) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Email,
-                        imeAction = ImeAction.Done
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
-                            focusManager.clearFocus()
-                            if (canProceed) onContinue(cleanUser, cleanEmail)
-                        }
-                    ),
-                    trailingIcon = if (isEmailValid) {
-                        {
-                            Icon(
-                                imageVector = ZenIcons.Check,
-                                contentDescription = "Valid email",
-                                tint = ZenColors.AccentMint,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    } else null,
-                    supportingText = if (cleanEmail.isNotEmpty() && !isEmailValid) {
-                        {
-                            Text(
-                                text = "Enter a valid email like name@domain.com",
-                                style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
-                            )
-                        }
-                    } else null,
-                    shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius),
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .background(ZenColors.SurfaceCard)
+                        .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .tactilePress { onContinue(cleanUser, if (isEmailEmptyOrValid) cleanEmail else "") }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = ZenIcons.Shield,
-                        contentDescription = null,
-                        tint = ZenColors.AccentBlue,
-                        modifier = Modifier.size(15.dp)
-                    )
                     Text(
-                        text = "Stored 100% locally on your device. No cloud login or tracking.",
+                        text = "Skip",
                         style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary)
                     )
                 }
             }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.staggeredEntrance(1)
+            ) {
+                Text(text = "Welcome to ZenRoute", style = ZenType.DisplayHero)
+                Text(
+                    text = "Turn your phone into a zero-bloat local AI gateway. Choose a local handle to personalize your workspace.",
+                    style = ZenType.Body
+                )
+            }
+
+            ExpressiveSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredEntrance(2),
+                cornerRadius = ConcentricTokens.HeroCardRadius,
+                contentPadding = 20.dp,
+                accentGlow = if (canProceed) ZenColors.AccentMint else null
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text(text = "LOCAL WORKSPACE", style = ZenType.MicroLabel)
+
+                    val fieldColors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ZenColors.AccentMint,
+                        unfocusedBorderColor = ZenColors.HairlineMid,
+                        focusedTextColor = ZenColors.TextPrimary,
+                        unfocusedTextColor = ZenColors.TextPrimary,
+                        cursorColor = ZenColors.AccentMint,
+                        focusedContainerColor = ZenColors.SurfaceLowest,
+                        unfocusedContainerColor = ZenColors.SurfaceLowest
+                    )
+
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Display Name", style = ZenType.Body) },
+                        placeholder = { Text("e.g. Ayush", style = ZenType.Body) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(
+                            onNext = { focusManager.moveFocus(FocusDirection.Down) }
+                        ),
+                        trailingIcon = if (cleanUser.isNotEmpty()) {
+                            {
+                                Icon(
+                                    imageVector = ZenIcons.Check,
+                                    contentDescription = "Valid name",
+                                    tint = ZenColors.AccentMint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else null,
+                        shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius),
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it },
+                        label = { Text("Email (Optional)", style = ZenType.Body) },
+                        placeholder = { Text("Labels encrypted vault backups", style = ZenType.Body) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Email,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                focusManager.clearFocus()
+                                if (canProceed) onContinue(cleanUser, cleanEmail)
+                            }
+                        ),
+                        trailingIcon = if (cleanEmail.isNotEmpty() && isEmailEmptyOrValid) {
+                            {
+                                Icon(
+                                    imageVector = ZenIcons.Check,
+                                    contentDescription = "Valid email",
+                                    tint = ZenColors.AccentMint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else null,
+                        supportingText = if (!isEmailEmptyOrValid) {
+                            {
+                                Text(
+                                    text = "Enter a valid email like name@domain.com, or leave blank.",
+                                    style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
+                                )
+                            }
+                        } else null,
+                        shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius),
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = ZenIcons.Shield,
+                            contentDescription = null,
+                            tint = ZenColors.AccentBlue,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "Stored 100% locally on your device. No account or tracking.",
+                            style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary)
+                        )
+                    }
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.weight(1f, fill = true))
-
+        // Pinned thumb-zone footer CTA
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
-                .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius + 4.dp))
-                .background(ctaBg)
-                .border(
-                    width = 1.dp,
-                    color = if (canProceed) ZenColors.AccentMint else ZenColors.HairlineMid,
-                    shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius + 4.dp)
-                )
-                .tactilePress(enabled = canProceed, confirmHaptic = true) {
-                    onContinue(cleanUser, cleanEmail)
-                },
-            contentAlignment = Alignment.Center
+                .background(ZenColors.VoidBlack)
+                .padding(horizontal = ConcentricTokens.ScreenHorizontalPad, vertical = 14.dp)
         ) {
-            Text(
-                text = "Continue to Permissions",
-                style = ZenType.ButtonLabel.copy(color = ctaText)
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius + 4.dp))
+                    .background(ctaBg)
+                    .border(
+                        width = 1.dp,
+                        color = if (canProceed) ZenColors.AccentMint else ZenColors.HairlineMid,
+                        shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius + 4.dp)
+                    )
+                    .tactilePress(enabled = canProceed, confirmHaptic = true) {
+                        onContinue(cleanUser, cleanEmail)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Continue to Permissions",
+                    style = ZenType.ButtonLabel.copy(color = ctaText)
+                )
+            }
         }
     }
 }

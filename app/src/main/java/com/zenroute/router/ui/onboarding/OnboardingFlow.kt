@@ -16,10 +16,10 @@ import com.zenroute.router.core.AppPrefs
 import com.zenroute.router.ui.theme.ZenMotion
 
 /**
- * Enforces exact Phase 3 sequence:
- * 1. Email & Username Setup
- * 2. Calm Permissions Briefing & Live Grant Flow
- * 3. Seamless transition straight into the real MainScaffold with the Interactive Spotlight Tour active.
+ * Enforces the 3-step onboarding flow with directional forward/backward spring transitions:
+ * 1. Local Workspace Identity (Optional Email / Skip friendly)
+ * 2. Calm Permissions Briefing & Live Grant Flow (with Back navigation)
+ * 3. Seamless transition straight into MainScaffold with the Interactive Spotlight Tour active.
  */
 @Composable
 fun OnboardingFlow(
@@ -32,8 +32,11 @@ fun OnboardingFlow(
     AnimatedContent(
         targetState = step,
         transitionSpec = {
-            (slideInHorizontally(ZenMotion.expressiveSpring()) { it / 3 } + fadeIn()) togetherWith
-                (slideOutHorizontally(ZenMotion.expressiveSpring()) { -it / 3 } + fadeOut())
+            val forward = targetState >= initialState
+            val enterOffset: (Int) -> Int = { if (forward) it / 3 else -it / 3 }
+            val exitOffset: (Int) -> Int = { if (forward) -it / 3 else it / 3 }
+            (slideInHorizontally(ZenMotion.expressiveSpring(), enterOffset) + fadeIn()) togetherWith
+                (slideOutHorizontally(ZenMotion.expressiveSpring(), exitOffset) + fadeOut())
         },
         label = "onboardingStep"
     ) { current ->
@@ -50,7 +53,8 @@ fun OnboardingFlow(
                 onContinue = {
                     appPrefs.completePreTourOnboarding()
                     onCompleted()
-                }
+                },
+                onBack = { step = 0 }
             )
         }
     }

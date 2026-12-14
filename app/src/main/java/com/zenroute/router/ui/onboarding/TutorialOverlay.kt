@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -46,13 +47,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -147,7 +148,6 @@ fun InteractiveTutorialOverlay(
     val current = steps[stepIndex]
     val isLast = stepIndex == steps.lastIndex
 
-    // Sync real app tab with the active tour step so the user sees the real UI live behind the spotlight
     LaunchedEffect(stepIndex) {
         onSelectTab(steps[stepIndex].tab)
     }
@@ -175,7 +175,6 @@ fun InteractiveTutorialOverlay(
         val padPx = with(density) { 10.dp.toPx() }
         val cornerPx = with(density) { 26.dp.toPx() }
 
-        // Resolve target spotlight rectangle (real UI element first, fallback to active dock tab)
         val rawTarget: Rect? = current.anchorKey?.let { anchors[it] } ?: tabBounds[current.tab]
         val hasSpotlight = !current.showSystemPreview && rawTarget != null && rawTarget.width > 10f
 
@@ -191,25 +190,43 @@ fun InteractiveTutorialOverlay(
         val spotAlpha by animateFloatAsState(if (hasSpotlight) 1f else 0f, ZenMotion.settleSpring(), label = "spotA")
 
         val dockRect = tabBounds[current.tab]
+        val cutoutPath = remember { Path().apply { fillType = PathFillType.EvenOdd } }
 
-        // Real cutout scrim using Offscreen compositing + BlendMode.Clear
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-        ) {
-            drawRect(color = ZenColors.ScrimDark)
+        // Single-pass EvenOdd cutout path: zero full-screen Offscreen layer allocation (60fps even on LITE tier)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            cutoutPath.reset()
+            cutoutPath.addRect(Rect(0f, 0f, size.width, size.height))
 
-            // Punch out active dock tab pill subtly so the user sees which tab they're on
             if (dockRect != null && dockRect.width > 8f) {
                 val dPad = 4.dp.toPx()
-                drawRoundRect(
-                    color = Color.Transparent,
-                    topLeft = Offset(dockRect.left - dPad, dockRect.top - dPad),
-                    size = Size(dockRect.width + dPad * 2f, dockRect.height + dPad * 2f),
-                    cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
-                    blendMode = BlendMode.Clear
+                val dCorner = 24.dp.toPx()
+                cutoutPath.addRoundRect(
+                    RoundRect(
+                        left = dockRect.left - dPad,
+                        top = dockRect.top - dPad,
+                        right = dockRect.right + dPad,
+                        bottom = dockRect.bottom + dPad,
+                        cornerRadius = CornerRadius(dCorner, dCorner)
+                    )
                 )
+            }
+
+            if (spotAlpha > 0.02f && animRight > animLeft + 4f && animBottom > animTop + 4f) {
+                cutoutPath.addRoundRect(
+                    RoundRect(
+                        left = animLeft,
+                        top = animTop,
+                        right = animRight,
+                        bottom = animBottom,
+                        cornerRadius = CornerRadius(cornerPx, cornerPx)
+                    )
+                )
+            }
+
+            drawPath(path = cutoutPath, color = ZenColors.ScrimDark)
+
+            if (dockRect != null && dockRect.width > 8f) {
+                val dPad = 4.dp.toPx()
                 drawRoundRect(
                     color = ZenColors.AccentMint.copy(alpha = 0.65f),
                     topLeft = Offset(dockRect.left - dPad, dockRect.top - dPad),
@@ -219,17 +236,9 @@ fun InteractiveTutorialOverlay(
                 )
             }
 
-            // Punch out primary feature spotlight
             if (spotAlpha > 0.02f && animRight > animLeft + 4f && animBottom > animTop + 4f) {
                 val topLeft = Offset(animLeft, animTop)
-                val size = Size(animRight - animLeft, animBottom - animTop)
-                drawRoundRect(
-                    color = Color.Transparent,
-                    topLeft = topLeft,
-                    size = size,
-                    cornerRadius = CornerRadius(cornerPx, cornerPx),
-                    blendMode = BlendMode.Clear
-                )
+                val spotSize = Size(animRight - animLeft, animBottom - animTop)
                 drawRoundRect(
                     brush = Brush.verticalGradient(
                         listOf(
@@ -238,14 +247,13 @@ fun InteractiveTutorialOverlay(
                         )
                     ),
                     topLeft = topLeft,
-                    size = size,
+                    size = spotSize,
                     cornerRadius = CornerRadius(cornerPx, cornerPx),
                     style = Stroke(width = 2.dp.toPx())
                 )
             }
         }
 
-        // Smart placement: put coach card below spotlight if spotlight is in top half, else above dock/spotlight
         val spotCenterY = (animTop + animBottom) * 0.5f
         val placeAtBottom = current.showSystemPreview || spotCenterY < screenH * 0.52f
 
@@ -257,7 +265,6 @@ fun InteractiveTutorialOverlay(
                 .padding(horizontal = ConcentricTokens.ScreenHorizontalPad)
                 .padding(top = 14.dp, bottom = 92.dp)
         ) {
-            // Top bar: Quick Skip + Step badge
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -267,19 +274,22 @@ fun InteractiveTutorialOverlay(
             ) {
                 Box(
                     modifier = Modifier
+                        .heightIn(min = 36.dp)
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(ZenColors.SurfaceFloating)
                         .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "TOUR • ${stepIndex + 1} / ${steps.size}",
+                        text = "STEP 3 OF 3 • ${stepIndex + 1} / ${steps.size}",
                         style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
                     )
                 }
 
                 Box(
                     modifier = Modifier
+                        .heightIn(min = 42.dp)
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(ZenColors.SurfaceFloating)
                         .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
@@ -287,7 +297,8 @@ fun InteractiveTutorialOverlay(
                             onSelectTab(ZenTab.HOME)
                             onFinish()
                         }
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "Skip",
@@ -296,14 +307,13 @@ fun InteractiveTutorialOverlay(
                 }
             }
 
-            // Floating Liquid Glass Coach-Mark Card
             AnimatedVisibility(
                 visible = !celebrating,
                 enter = fadeIn() + slideInVertically(ZenMotion.expressiveSpring()) { it / 4 },
                 exit = fadeOut() + slideOutVertically { it / 4 },
                 modifier = Modifier
                     .align(if (placeAtBottom) Alignment.BottomCenter else Alignment.TopCenter)
-                    .padding(top = if (placeAtBottom) 0.dp else 48.dp)
+                    .padding(top = if (placeAtBottom) 0.dp else 54.dp)
             ) {
                 ExpressiveSurface(
                     modifier = Modifier.fillMaxWidth(),
@@ -379,7 +389,6 @@ fun InteractiveTutorialOverlay(
                             }
                         }
 
-                        // Progress pills + Navigation row
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -415,11 +424,13 @@ fun InteractiveTutorialOverlay(
                                 if (stepIndex > 0) {
                                     Box(
                                         modifier = Modifier
+                                            .heightIn(min = 42.dp)
                                             .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                                             .background(ZenColors.SurfaceCardHigh)
                                             .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
                                             .tactilePress { stepIndex-- }
-                                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         Text(
                                             text = "Back",
@@ -430,6 +441,7 @@ fun InteractiveTutorialOverlay(
 
                                 Box(
                                     modifier = Modifier
+                                        .heightIn(min = 42.dp)
                                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                                         .background(ZenColors.AccentMint)
                                         .tactilePress(confirmHaptic = isLast) {
@@ -439,7 +451,8 @@ fun InteractiveTutorialOverlay(
                                                 stepIndex++
                                             }
                                         }
-                                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = if (isLast) "Start Routing" else "Next",
@@ -452,7 +465,6 @@ fun InteractiveTutorialOverlay(
                 }
             }
 
-            // Satisfying Completion Celebration Pill
             AnimatedVisibility(
                 visible = celebrating,
                 enter = scaleIn(ZenMotion.spatialBounce()) + fadeIn(),
