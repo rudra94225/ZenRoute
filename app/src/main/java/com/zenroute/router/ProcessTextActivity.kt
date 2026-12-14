@@ -39,7 +39,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.zenroute.router.core.ChatMessage
+import com.zenroute.router.core.ReasoningCleaner
 import com.zenroute.router.ui.components.ExpressiveSurface
+import com.zenroute.router.ui.components.MarkdownText
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
 import com.zenroute.router.ui.theme.ZenTheme
@@ -99,12 +101,12 @@ private fun ProcessTextOverlay(
                         ChatMessage("user", sourceText)
                     ),
                     onStreamDelta = { delta ->
-                        val latest = synchronized(sb) {
+                        val clean = synchronized(sb) {
                             sb.append(delta)
-                            sb.toString()
+                            ReasoningCleaner.split(sb.toString()).answer
                         }
                         scope.launch(Dispatchers.Main.immediate) {
-                            output = latest
+                            output = clean
                         }
                     }
                 )
@@ -192,14 +194,14 @@ private fun ProcessTextOverlay(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 260.dp)
+                            .heightIn(max = 280.dp)
                             .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
                             .background(ZenColors.SurfaceLowest)
                             .verticalScroll(rememberScrollState())
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(text = output, style = ZenType.Body.copy(color = ZenColors.TextPrimary))
+                        MarkdownText(markdown = output)
                         Text(
                             text = "Copy Result",
                             style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint),
