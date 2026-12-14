@@ -3,6 +3,7 @@ package com.zenroute.router
 import android.app.Application
 import com.zenroute.router.core.AppPrefs
 import com.zenroute.router.core.ChatHistoryStore
+import com.zenroute.router.core.ChatTaskManager
 import com.zenroute.router.core.CooldownManager
 import com.zenroute.router.core.DeviceTier
 import com.zenroute.router.core.GraphicsTier
@@ -27,6 +28,8 @@ class ZenRouteApp : Application() {
         private set
     lateinit var chatHistoryStore: ChatHistoryStore
         private set
+    lateinit var chatTaskManager: ChatTaskManager
+        private set
     lateinit var graphicsTier: GraphicsTier
         private set
 
@@ -40,5 +43,6 @@ class ZenRouteApp : Application() {
         routerEngine = RouterEngine(appPrefs, keyVault, providerRegistry, cooldownManager)
         proxyServer = LocalProxyServer(routerEngine, keyVault)
         chatHistoryStore = ChatHistoryStore(this)
+        chatTaskManager = ChatTaskManager(appPrefs, routerEngine, chatHistoryStore)
     }
 }
