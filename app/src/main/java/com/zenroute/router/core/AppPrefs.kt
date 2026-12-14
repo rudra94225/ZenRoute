@@ -25,6 +25,7 @@ data class RouterSettings(
     val accountIds: Map<String, String> = emptyMap(),
     val updateRepo: String = "rudra94225/ZenRoute",
     val onboardingDone: Boolean = false,
+    val tutorialDone: Boolean = false,
     val profile: UserProfile = UserProfile()
 )
 
@@ -35,6 +36,12 @@ class AppPrefs(context: Context) {
     val settings: StateFlow<RouterSettings> = _settings.asStateFlow()
 
     private fun load(): RouterSettings {
+        val onboardingDone = prefs.getBoolean("onboarding_done", false)
+        val tutorialDone = if (prefs.contains("tutorial_done")) {
+            prefs.getBoolean("tutorial_done", false)
+        } else {
+            onboardingDone
+        }
         return RouterSettings(
             port = prefs.getInt("port", 8080),
             lanEnabled = prefs.getBoolean("lan_enabled", false),
@@ -47,7 +54,8 @@ class AppPrefs(context: Context) {
             cachedModels = loadCachedModels(),
             accountIds = loadAccountIds(),
             updateRepo = prefs.getString("update_repo", "rudra94225/ZenRoute") ?: "rudra94225/ZenRoute",
-            onboardingDone = prefs.getBoolean("onboarding_done", false),
+            onboardingDone = onboardingDone,
+            tutorialDone = tutorialDone,
             profile = UserProfile(
                 username = prefs.getString("username", "") ?: "",
                 email = prefs.getString("email", "") ?: ""
@@ -68,6 +76,22 @@ class AppPrefs(context: Context) {
     fun setOnboardingDone(done: Boolean) {
         prefs.edit().putBoolean("onboarding_done", done).apply()
         _settings.value = _settings.value.copy(onboardingDone = done)
+    }
+
+    fun setTutorialDone(done: Boolean) {
+        prefs.edit().putBoolean("tutorial_done", done).apply()
+        _settings.value = _settings.value.copy(tutorialDone = done)
+    }
+
+    fun completePreTourOnboarding() {
+        prefs.edit()
+            .putBoolean("onboarding_done", true)
+            .putBoolean("tutorial_done", false)
+            .apply()
+        _settings.value = _settings.value.copy(
+            onboardingDone = true,
+            tutorialDone = false
+        )
     }
 
     fun setLanEnabled(enabled: Boolean) {
@@ -196,10 +220,6 @@ class AppPrefs(context: Context) {
         return _settings.value.blockedModels.count { it.startsWith(prefix) }
     }
 
-    /**
-     * Toggles block state for a model. Returns true if now blocked, false if unblocked.
-     * Automatically removes from favorites and shifts active selection if it was active.
-     */
     fun toggleBlockedModel(providerId: String, modelId: String): Boolean {
         val key = blockKey(providerId, modelId)
         val updated = _settings.value.blockedModels.toMutableSet()
@@ -215,7 +235,7 @@ class AppPrefs(context: Context) {
         prefs.edit().putString("blocked_models", arr.toString()).apply()
 
         var favs = _settings.value.favorites
-        var selProv = _settings.value.selectedProviderId
+        val selProv = _settings.value.selectedProviderId
         var selModel = _settings.value.selectedModelId
 
         if (nowBlocked) {
