@@ -656,4 +656,23 @@ object ZenIcons {
             }
         }
     }
+    val Edit: ImageVector by lazy {
+        strokeIcon("Edit") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(16.5f, 4.5f)
+                lineTo(19.5f, 7.5f)
+                lineTo(8.5f, 18.5f)
+                lineTo(4.5f, 19.5f)
+                lineTo(5.5f, 15.5f)
+                close()
+                moveTo(14f, 7f)
+                lineTo(17f, 10f)
+            }
+        }
+    }
 }
