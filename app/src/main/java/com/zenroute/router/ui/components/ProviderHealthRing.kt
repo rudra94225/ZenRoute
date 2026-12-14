@@ -45,14 +45,21 @@ fun ProviderHealthRing(
     }
 
     Box(
-        modifier = modifier.size(42.dp),
+        modifier = modifier.size(44.dp),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.size(42.dp)) {
+        Canvas(modifier = Modifier.size(44.dp)) {
             val strokePx = 3.dp.toPx()
             val pad = strokePx / 2f
             val arcSize = Size(size.width - strokePx, size.height - strokePx)
             val topLeft = Offset(pad, pad)
+
+            if (hasKey) {
+                drawCircle(
+                    color = ringColor.copy(alpha = 0.09f),
+                    radius = (size.minDimension - strokePx * 2f) / 2f
+                )
+            }
 
             drawArc(
                 color = Color.White.copy(alpha = 0.08f),

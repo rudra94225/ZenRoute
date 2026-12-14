@@ -2,6 +2,7 @@ package com.zenroute.router.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -26,8 +28,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zenroute.router.ui.theme.ConcentricTokens
@@ -48,7 +55,9 @@ enum class ZenTab(val label: String, val icon: ImageVector) {
 fun FloatingNavDock(
     selectedTab: ZenTab,
     onSelectTab: (ZenTab) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isRouterLive: Boolean = false,
+    onTabBoundsChanged: (ZenTab, Rect) -> Unit = { _, _ -> }
 ) {
     val tabs = ZenTab.entries
     val selectedIdx = tabs.indexOf(selectedTab).coerceAtLeast(0)
@@ -58,6 +67,13 @@ fun FloatingNavDock(
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.42f to ZenColors.VoidBlack.copy(alpha = 0.78f),
+                    1f to ZenColors.VoidBlack
+                )
+            )
             .navigationBarsPadding()
             .padding(horizontal = 20.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
@@ -90,10 +106,22 @@ fun FloatingNavDock(
                     .width(slotWidth)
                     .fillMaxHeight()
                     .clip(pillShape)
-                    .background(ZenColors.AccentMintContainer)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                ZenColors.AccentMint.copy(alpha = 0.22f),
+                                ZenColors.AccentMint.copy(alpha = 0.09f)
+                            )
+                        )
+                    )
                     .border(
                         width = 1.dp,
-                        color = ZenColors.AccentMint.copy(alpha = 0.28f),
+                        brush = Brush.verticalGradient(
+                            listOf(
+                                ZenColors.AccentMint.copy(alpha = 0.45f),
+                                ZenColors.AccentMint.copy(alpha = 0.14f)
+                            )
+                        ),
                         shape = pillShape
                     )
             )
@@ -106,27 +134,57 @@ fun FloatingNavDock(
                         animationSpec = ZenMotion.settleSpring(),
                         label = "tabTint_${tab.name}"
                     )
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (isSelected) 1.08f else 0.96f,
+                        animationSpec = ZenMotion.snappySpring(),
+                        label = "tabScale_${tab.name}"
+                    )
+                    val iconLift by animateDpAsState(
+                        targetValue = if (isSelected) (-1).dp else 0.dp,
+                        animationSpec = ZenMotion.snappySpring(),
+                        label = "tabLift_${tab.name}"
+                    )
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .tactilePress(pressedScale = 0.94f) { onSelectTab(tab) },
+                            .onGloballyPositioned { coords ->
+                                onTabBoundsChanged(tab, coords.boundsInRoot())
+                            }
+                            .tactilePress(pressedScale = 0.93f) { onSelectTab(tab) },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.label,
-                            tint = tint,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                tint = tint,
+                                modifier = Modifier
+                                    .offset(y = iconLift)
+                                    .graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    }
+                                    .size(20.dp)
+                            )
+                            if (tab == ZenTab.HOME && isRouterLive) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = 5.dp, y = (-2).dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(ZenColors.AccentMint)
+                                )
+                            }
+                        }
                         Text(
                             text = tab.label,
                             style = ZenType.MicroLabel.copy(
                                 color = tint,
                                 fontSize = 10.sp,
-                                letterSpacing = 0.4.sp
+                                letterSpacing = 0.45.sp
                             ),
                             modifier = Modifier.padding(top = 3.dp)
                         )

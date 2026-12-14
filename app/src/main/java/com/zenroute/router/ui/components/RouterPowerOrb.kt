@@ -1,6 +1,7 @@
 package com.zenroute.router.ui.components
 
 import android.os.Build
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -31,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import com.zenroute.router.core.GraphicsTier
 import com.zenroute.router.ui.theme.LocalGraphicsTier
 import com.zenroute.router.ui.theme.ZenColors
+import com.zenroute.router.ui.theme.ZenIcons
 import com.zenroute.router.ui.theme.ZenMotion
 import com.zenroute.router.ui.theme.ZenShaders
 import com.zenroute.router.ui.theme.ZenType
@@ -49,13 +52,18 @@ fun RouterPowerOrb(
         animationSpec = ZenMotion.expressiveSpring(),
         label = "orbActive"
     )
+    val accent by animateColorAsState(
+        targetValue = if (isRunning) ZenColors.AccentMint else ZenColors.AccentBlue,
+        animationSpec = ZenMotion.settleSpring(),
+        label = "orbAccent"
+    )
 
     val infinite = rememberInfiniteTransition(label = "orbLoop")
     val orbitDeg by infinite.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4800, easing = LinearEasing),
+            animation = tween(durationMillis = 4400, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orbitDeg"
@@ -87,14 +95,13 @@ fun RouterPowerOrb(
 
     Box(
         modifier = modifier
-            .size(168.dp)
-            .tactilePress(pressedScale = 0.94f, confirmHaptic = true, onClick = onToggle),
+            .size(172.dp)
+            .tactilePress(pressedScale = 0.93f, confirmHaptic = true, onClick = onToggle),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val center = Offset(size.width / 2f, size.height / 2f)
             val baseRadius = size.minDimension * 0.34f
-            val accent = if (isRunning) ZenColors.AccentMint else ZenColors.AccentBlue
 
             if (auraShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val brush = ZenShaders.auraBrush(
@@ -110,7 +117,7 @@ fun RouterPowerOrb(
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            accent.copy(alpha = 0.08f + 0.16f * activeFrac),
+                            accent.copy(alpha = 0.08f + 0.18f * activeFrac),
                             Color.Transparent
                         ),
                         center = center,
@@ -124,37 +131,62 @@ fun RouterPowerOrb(
             if (activeFrac > 0.05f) {
                 val rippleRadius = baseRadius + (size.minDimension * 0.16f * pulseFrac)
                 drawCircle(
-                    color = ZenColors.AccentMint.copy(alpha = (1f - pulseFrac) * 0.35f * activeFrac),
+                    color = ZenColors.AccentMint.copy(alpha = (1f - pulseFrac) * 0.36f * activeFrac),
                     radius = rippleRadius,
                     center = center,
                     style = Stroke(width = 1.5.dp.toPx())
                 )
             }
 
+            // Glass dome core with top-down specular shading
             drawCircle(
-                color = ZenColors.SurfaceCardHigh,
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        ZenColors.SurfaceElevated,
+                        ZenColors.SurfaceCard
+                    ),
+                    startY = center.y - baseRadius,
+                    endY = center.y + baseRadius
+                ),
                 radius = baseRadius,
                 center = center
             )
 
+            // Subtle inner accent tint when running
+            if (activeFrac > 0.01f) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            ZenColors.AccentMint.copy(alpha = 0.15f * activeFrac),
+                            Color.Transparent
+                        ),
+                        center = Offset(center.x, center.y - baseRadius * 0.3f),
+                        radius = baseRadius * 1.1f
+                    ),
+                    radius = baseRadius,
+                    center = center
+                )
+            }
+
+            // Crisp top specular rim
             drawCircle(
                 brush = Brush.verticalGradient(
                     listOf(
-                        Color.White.copy(alpha = 0.24f),
-                        Color.White.copy(alpha = 0.04f)
+                        Color.White.copy(alpha = 0.30f),
+                        Color.White.copy(alpha = 0.05f)
                     )
                 ),
                 radius = baseRadius,
                 center = center,
-                style = Stroke(width = 1.2.dp.toPx())
+                style = Stroke(width = 1.25.dp.toPx())
             )
 
-            val ringRadius = baseRadius + 9.dp.toPx()
+            val ringRadius = baseRadius + 9.5.dp.toPx()
             val arcTopLeft = Offset(center.x - ringRadius, center.y - ringRadius)
             val arcSize = Size(ringRadius * 2f, ringRadius * 2f)
 
             drawArc(
-                color = Color.White.copy(alpha = 0.08f),
+                color = Color.White.copy(alpha = 0.07f),
                 startAngle = 0f,
                 sweepAngle = 360f,
                 useCenter = false,
@@ -173,23 +205,45 @@ fun RouterPowerOrb(
                     center = center
                 ),
                 startAngle = if (isRunning) orbitDeg else -90f,
-                sweepAngle = 72f + 165f * activeFrac,
+                sweepAngle = 76f + 168f * activeFrac,
                 useCenter = false,
                 topLeft = arcTopLeft,
                 size = arcSize,
                 style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
             )
+
+            // Secondary subtle counter-rotating orbital trail when online
+            if (activeFrac > 0.05f) {
+                val outerRing = ringRadius + 6.dp.toPx()
+                val outerTopLeft = Offset(center.x - outerRing, center.y - outerRing)
+                val outerSize = Size(outerRing * 2f, outerRing * 2f)
+                drawArc(
+                    color = ZenColors.AccentMint.copy(alpha = 0.24f * activeFrac),
+                    startAngle = -orbitDeg * 0.7f,
+                    sweepAngle = 64f,
+                    useCenter = false,
+                    topLeft = outerTopLeft,
+                    size = outerSize,
+                    style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
         }
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
+            Icon(
+                imageVector = ZenIcons.Power,
+                contentDescription = if (isRunning) "Stop Router" else "Start Router",
+                tint = if (isRunning) ZenColors.AccentMint else ZenColors.TextPrimary,
+                modifier = Modifier.size(20.dp)
+            )
             Text(
                 text = if (isRunning) "ONLINE" else "START",
                 style = ZenType.MicroLabel.copy(
                     color = if (isRunning) ZenColors.AccentMint else ZenColors.TextPrimary,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                     letterSpacing = 1.6.sp
                 )
             )
