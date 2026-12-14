@@ -4,11 +4,18 @@ import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,11 +27,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -33,10 +43,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -51,10 +62,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -78,9 +93,11 @@ import com.zenroute.router.core.ReasoningCleaner
 import com.zenroute.router.core.SavedChatMessage
 import com.zenroute.router.ui.components.MarkdownText
 import com.zenroute.router.ui.components.ModelPickerDialog
+import com.zenroute.router.ui.onboarding.TourAnchors
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
 import com.zenroute.router.ui.theme.ZenIcons
+import com.zenroute.router.ui.theme.ZenMotion
 import com.zenroute.router.ui.theme.ZenType
 import com.zenroute.router.ui.theme.tactilePress
 import kotlinx.coroutines.CancellationException
@@ -102,8 +119,12 @@ private const val PLAYGROUND_SYSTEM_PROMPT =
         "ALWAYS format each file as a fenced code block with the filename on the fence line like ```python:example.py or ```txt:notes.txt. " +
         "NEVER output data:text/plain or percent-encoded download links."
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(app: ZenRouteApp) {
+fun ChatScreen(
+    app: ZenRouteApp,
+    onRegisterAnchor: (String, Rect) -> Unit = { _, _ -> }
+) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -128,7 +149,7 @@ fun ChatScreen(app: ZenRouteApp) {
     }
 
     var pickerProvider by remember { mutableStateOf<ProviderSpec?>(null) }
-    var showHistoryDialog by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
 
     var sessionId by remember { mutableStateOf(savedSessions.firstOrNull()?.id ?: UUID.randomUUID().toString()) }
     var sessionCreatedAt by remember { mutableLongStateOf(savedSessions.firstOrNull()?.createdAtMs ?: System.currentTimeMillis()) }
@@ -212,6 +233,120 @@ fun ChatScreen(app: ZenRouteApp) {
         Toast.makeText(context, "Stopped — ready to switch AI", Toast.LENGTH_SHORT).show()
     }
 
+    fun sendPrompt(overridePrompt: String? = null) {
+        val promptText = (overridePrompt ?: draft).trim()
+        val attached = pendingAttachment
+        if (promptText.isBlank() && attached == null) return
+        if (isSending) return
+
+        draft = ""
+        pendingAttachment = null
+        isSending = true
+
+        val displayContent = promptText.ifBlank {
+            if (attached?.isImage == true) "Analyze this image." else "Analyze this file."
+        }
+        val userBubble = SavedChatMessage(
+            id = System.nanoTime(),
+            role = "user",
+            content = displayContent,
+            attachmentSummary = attached?.displayName.orEmpty()
+        )
+        val replyId = System.nanoTime() + 1L
+        bubbles.add(userBubble)
+        bubbles.add(SavedChatMessage(replyId, "assistant", "", "", "Routing..."))
+        persistCurrentChat()
+
+        val apiMessages = ArrayList<ChatMessage>()
+        apiMessages.add(ChatMessage("system", PLAYGROUND_SYSTEM_PROMPT))
+        val prior = bubbles.filter { it.id != replyId && it.id != userBubble.id }.takeLast(12)
+        prior.forEach { apiMessages.add(ChatMessage(it.role, it.content)) }
+
+        val finalUserText = buildString {
+            append(displayContent)
+            if (attached != null && !attached.isImage && !attached.textContent.isNullOrBlank()) {
+                append("\n\n")
+                append(attached.textContent)
+            }
+        }
+        apiMessages.add(
+            ChatMessage(
+                role = "user",
+                content = finalUserText,
+                imageBase64 = if (attached?.isImage == true) attached.imageBase64 else null,
+                imageMimeType = if (attached?.isImage == true) attached.mimeType else null
+            )
+        )
+
+        val targetProvider = activeState?.spec?.id
+        val targetModel = activeModel
+
+        activeJob = scope.launch {
+            try {
+                val rawContentSb = StringBuilder()
+                val rawThinkSb = StringBuilder()
+
+                fun pushLiveUpdate(isThinkingOnly: Boolean) {
+                    val split = synchronized(rawContentSb) {
+                        ReasoningCleaner.split(rawContentSb.toString(), rawThinkSb.toString())
+                    }
+                    scope.launch(Dispatchers.Main.immediate) {
+                        val idx = bubbles.indexOfFirst { it.id == replyId }
+                        if (idx >= 0) {
+                            bubbles[idx] = bubbles[idx].copy(
+                                content = split.answer,
+                                thinking = split.thinking,
+                                meta = if (split.answer.isBlank() && (isThinkingOnly || split.thinking.isNotBlank()))
+                                    "Thinking..."
+                                else "Streaming..."
+                            )
+                        }
+                    }
+                }
+
+                val res = app.routerEngine.routeChat(
+                    requestedModel = targetModel,
+                    preferredProviderId = targetProvider,
+                    messages = apiMessages,
+                    onStreamDelta = { delta ->
+                        synchronized(rawContentSb) { rawContentSb.append(delta) }
+                        pushLiveUpdate(isThinkingOnly = false)
+                    },
+                    onThinkingDelta = { tDelta ->
+                        synchronized(rawContentSb) { rawThinkSb.append(tDelta) }
+                        pushLiveUpdate(isThinkingOnly = true)
+                    },
+                    onConnectionOpen = { conn -> activeConnRef.set(conn) }
+                )
+                val idx = bubbles.indexOfFirst { it.id == replyId }
+                if (idx >= 0) {
+                    val failoverTag = if (res.failoverCount > 0) " • failover x${res.failoverCount}" else ""
+                    bubbles[idx] = bubbles[idx].copy(
+                        content = res.content,
+                        thinking = res.thinking,
+                        meta = "${res.providerName} • ${res.modelUsed.substringAfterLast('/')} • ${res.latencyMs}ms$failoverTag"
+                    )
+                }
+                persistCurrentChat()
+            } catch (_: CancellationException) {
+                // Handled cleanly by killActiveTask()
+            } catch (e: Exception) {
+                val idx = bubbles.indexOfFirst { it.id == replyId }
+                if (idx >= 0) {
+                    bubbles[idx] = bubbles[idx].copy(
+                        content = e.message ?: "Request failed",
+                        meta = "Error"
+                    )
+                }
+                persistCurrentChat()
+            } finally {
+                activeConnRef.set(null)
+                isSending = false
+                activeJob = null
+            }
+        }
+    }
+
     fun startNewChat() {
         if (isSending) killActiveTask()
         sessionId = UUID.randomUUID().toString()
@@ -231,7 +366,7 @@ fun ChatScreen(app: ZenRouteApp) {
         ) {
             app.appPrefs.setActiveSelection(session.providerId, session.modelId)
         }
-        showHistoryDialog = false
+        showHistorySheet = false
     }
 
     LaunchedEffect(bubbles.size) {
@@ -248,10 +383,11 @@ fun ChatScreen(app: ZenRouteApp) {
             .imePadding()
             .padding(bottom = 96.dp)
     ) {
-        // Minimalist Gemini-inspired Top Bar
+        // Minimalist Flagship Top Bar
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .onGloballyPositioned { onRegisterAnchor(TourAnchors.CHAT_TOP_BAR, it.boundsInRoot()) }
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -260,14 +396,13 @@ fun ChatScreen(app: ZenRouteApp) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // History icon + count
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(ZenColors.SurfaceCard)
-                        .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
-                        .tactilePress { showHistoryDialog = true }
-                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .tactilePress { showHistorySheet = true }
+                        .padding(horizontal = 11.dp, vertical = 8.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -286,21 +421,30 @@ fun ChatScreen(app: ZenRouteApp) {
                     }
                 }
 
-                // Centered Current Model Selector Pill (like Gemini's top model dropdown)
+                // Centered Active Model Pill with provider color dot
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 10.dp)
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(ZenColors.SurfaceCard)
-                        .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .tactilePress(enabled = activeState != null) {
                             activeState?.let { pickerProvider = it.spec }
                         }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (activeState != null) {
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(Color(activeState.spec.accentHex))
+                        )
+                    }
                     Text(
                         text = if (activeModel.isNotBlank()) activeModel.substringAfterLast('/')
                         else "Add a free key",
@@ -319,13 +463,12 @@ fun ChatScreen(app: ZenRouteApp) {
                     )
                 }
 
-                // New Chat button
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .background(ZenColors.SurfaceCard)
-                        .border(1.dp, ZenColors.HairlineMid, CircleShape)
+                        .border(1.dp, ZenColors.HairlineTop, CircleShape)
                         .tactilePress(confirmHaptic = true) { startNewChat() },
                     contentAlignment = Alignment.Center
                 ) {
@@ -338,7 +481,6 @@ fun ChatScreen(app: ZenRouteApp) {
                 }
             }
 
-            // Compact Horizontal Strip: Favorites + Connected Providers
             if (validFavorites.isNotEmpty() || connectedStates.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -352,19 +494,17 @@ fun ChatScreen(app: ZenRouteApp) {
                             modifier = Modifier
                                 .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                                 .background(
-                                    if (isCurrent) ZenColors.AccentAmber.copy(alpha = 0.18f)
-                                    else ZenColors.SurfaceLowest
+                                    if (isCurrent) ZenColors.AccentAmberContainer else ZenColors.SurfaceLowest
                                 )
                                 .border(
                                     1.dp,
-                                    if (isCurrent) ZenColors.AccentAmber.copy(alpha = 0.55f)
-                                    else ZenColors.HairlineMid,
+                                    if (isCurrent) ZenColors.AccentAmber.copy(alpha = 0.55f) else ZenColors.HairlineMid,
                                     RoundedCornerShape(ConcentricTokens.ChipRadius)
                                 )
                                 .tactilePress {
                                     app.appPrefs.setActiveSelection(fav.providerId, fav.modelId)
                                 }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
@@ -402,7 +542,7 @@ fun ChatScreen(app: ZenRouteApp) {
                                     }.orEmpty()
                                     app.appPrefs.setActiveSelection(st.spec.id, firstAllowed)
                                 }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -446,24 +586,72 @@ fun ChatScreen(app: ZenRouteApp) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 48.dp, bottom = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                .padding(top = 36.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            Text(
-                                text = if (settings.profile.username.isNotBlank())
-                                    "Hi ${settings.profile.username}"
-                                else "ZenRoute",
-                                style = ZenType.DisplayHero.copy(color = ZenColors.AccentMint)
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(ZenColors.AccentMintContainer)
+                                    .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = ZenIcons.Spark,
+                                    contentDescription = null,
+                                    tint = ZenColors.AccentMint,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = if (settings.profile.username.isNotBlank())
+                                        "Hi ${settings.profile.username}"
+                                    else "ZenRoute",
+                                    style = ZenType.DisplayHero.copy(color = ZenColors.AccentMint)
+                                )
+                                Text(
+                                    text = "What would you like to build or study today?",
+                                    style = ZenType.SectionTitle.copy(color = ZenColors.TextSecondary)
+                                )
+                            }
+
+                            // Starter Prompt Chips for zero-friction first run
+                            val starters = listOf(
+                                "Explain a tricky topic simply",
+                                "Write a clean Python script file",
+                                "Compare two approaches in a table"
                             )
-                            Text(
-                                text = "What would you like to build or study today?",
-                                style = ZenType.SectionTitle.copy(color = ZenColors.TextSecondary)
-                            )
-                            Text(
-                                text = "Full Markdown, downloadable files & .zip bundles, image/file attachments, instant Stop, and saved chat history.",
-                                style = ZenType.Body,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                starters.forEach { prompt ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                                            .background(ZenColors.SurfaceCard)
+                                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                                            .tactilePress(enabled = activeState != null) {
+                                                sendPrompt(prompt)
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = prompt,
+                                            style = ZenType.Body.copy(color = ZenColors.TextPrimary)
+                                        )
+                                        Icon(
+                                            imageVector = ZenIcons.ArrowUpRight,
+                                            contentDescription = null,
+                                            tint = ZenColors.AccentMint,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -471,7 +659,6 @@ fun ChatScreen(app: ZenRouteApp) {
                 items(bubbles, key = { it.id }) { bubble ->
                     val isUser = bubble.role == "user"
                     if (isUser) {
-                        // User Message: Right-aligned soft dark rounded bubble (Gemini style)
                         Box(
                             modifier = Modifier.fillMaxWidth(),
                             contentAlignment = Alignment.CenterEnd
@@ -487,10 +674,10 @@ fun ChatScreen(app: ZenRouteApp) {
                                             bottomEnd = 8.dp
                                         )
                                     )
-                                    .background(Color(0xFF1A1D24))
+                                    .background(ZenColors.SurfaceCardHigh)
                                     .border(
                                         1.dp,
-                                        ZenColors.HairlineMid,
+                                        ZenColors.HairlineTop,
                                         RoundedCornerShape(
                                             topStart = 24.dp,
                                             topEnd = 24.dp,
@@ -519,7 +706,6 @@ fun ChatScreen(app: ZenRouteApp) {
                             }
                         }
                     } else {
-                        // AI Response: NO BOX — full-width editorial flow directly on AMOLED black!
                         AssistantFullWidthMessage(
                             bubble = bubble,
                             onCopyAll = {
@@ -573,10 +759,9 @@ fun ChatScreen(app: ZenRouteApp) {
                 }
             }
 
-            // Floating Scroll-to-Bottom Button (like Gemini's ↓ button)
-            androidx.compose.animation.AnimatedVisibility(
+            AnimatedVisibility(
                 visible = showScrollDown,
-                enter = fadeIn() + scaleIn(),
+                enter = fadeIn() + scaleIn(ZenMotion.snappySpring()),
                 exit = fadeOut() + scaleOut(),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -584,9 +769,9 @@ fun ChatScreen(app: ZenRouteApp) {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
-                        .background(Color(0xE81C2029))
+                        .background(ZenColors.SurfaceFloating)
                         .border(1.dp, ZenColors.HairlineTop, CircleShape)
                         .tactilePress {
                             scope.launch {
@@ -614,7 +799,7 @@ fun ChatScreen(app: ZenRouteApp) {
                     .clip(RoundedCornerShape(14.dp))
                     .background(ZenColors.SurfaceCardHigh)
                     .border(1.dp, ZenColors.AccentBlue.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -633,28 +818,27 @@ fun ChatScreen(app: ZenRouteApp) {
             }
         }
 
-        // Sleek Gemini-Style Floating Pill Composer
+        // Floating Liquid Glass Pill Composer
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(28.dp))
-                .background(Color(0xFF151820))
+                .background(ZenColors.SurfaceCard)
                 .border(
                     width = 1.dp,
-                    color = if (isSending) ZenColors.AccentCoral.copy(alpha = 0.5f) else ZenColors.HairlineTop,
+                    color = if (isSending) ZenColors.AccentCoral.copy(alpha = 0.55f) else ZenColors.HairlineTop,
                     shape = RoundedCornerShape(28.dp)
                 )
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Attach File/Image Button
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(42.dp)
                     .clip(CircleShape)
-                    .background(if (pendingAttachment != null) ZenColors.AccentBlue.copy(alpha = 0.18f) else Color.Transparent)
+                    .background(if (pendingAttachment != null) ZenColors.AccentBlueContainer else Color.Transparent)
                     .tactilePress(enabled = !isSending) {
                         filePickerLauncher.launch(arrayOf("*/*"))
                     },
@@ -668,7 +852,6 @@ fun ChatScreen(app: ZenRouteApp) {
                 )
             }
 
-            // Borderless Smooth Input Field
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -704,148 +887,47 @@ fun ChatScreen(app: ZenRouteApp) {
                 )
             }
 
-            // Send OR Instant Stop/Kill Task Button
-            if (isSending) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(ZenColors.AccentCoral)
-                        .tactilePress(confirmHaptic = true) { killActiveTask() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = ZenIcons.Stop,
-                        contentDescription = "Stop Task",
-                        tint = ZenColors.VoidBlack,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            } else {
-                val canSend = draft.isNotBlank() || pendingAttachment != null
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(if (canSend) ZenColors.AccentMint else Color(0xFF222632))
-                        .tactilePress(enabled = canSend, confirmHaptic = true) {
-                            val promptText = draft.trim()
-                            val attached = pendingAttachment
-                            draft = ""
-                            pendingAttachment = null
-                            isSending = true
-
-                            val displayContent = promptText.ifBlank {
-                                if (attached?.isImage == true) "Analyze this image." else "Analyze this file."
-                            }
-                            val userBubble = SavedChatMessage(
-                                id = System.nanoTime(),
-                                role = "user",
-                                content = displayContent,
-                                attachmentSummary = attached?.displayName.orEmpty()
-                            )
-                            val replyId = System.nanoTime() + 1L
-                            bubbles.add(userBubble)
-                            bubbles.add(SavedChatMessage(replyId, "assistant", "", "", "Routing..."))
-                            persistCurrentChat()
-
-                            val apiMessages = ArrayList<ChatMessage>()
-                            apiMessages.add(ChatMessage("system", PLAYGROUND_SYSTEM_PROMPT))
-                            val prior = bubbles.filter { it.id != replyId && it.id != userBubble.id }.takeLast(12)
-                            prior.forEach { apiMessages.add(ChatMessage(it.role, it.content)) }
-
-                            val finalUserText = buildString {
-                                append(displayContent)
-                                if (attached != null && !attached.isImage && !attached.textContent.isNullOrBlank()) {
-                                    append("\n\n")
-                                    append(attached.textContent)
-                                }
-                            }
-                            apiMessages.add(
-                                ChatMessage(
-                                    role = "user",
-                                    content = finalUserText,
-                                    imageBase64 = if (attached?.isImage == true) attached.imageBase64 else null,
-                                    imageMimeType = if (attached?.isImage == true) attached.mimeType else null
-                                )
-                            )
-
-                            val targetProvider = activeState?.spec?.id
-                            val targetModel = activeModel
-
-                            activeJob = scope.launch {
-                                try {
-                                    val rawContentSb = StringBuilder()
-                                    val rawThinkSb = StringBuilder()
-
-                                    fun pushLiveUpdate(isThinkingOnly: Boolean) {
-                                        val split = synchronized(rawContentSb) {
-                                            ReasoningCleaner.split(rawContentSb.toString(), rawThinkSb.toString())
-                                        }
-                                        scope.launch(Dispatchers.Main.immediate) {
-                                            val idx = bubbles.indexOfFirst { it.id == replyId }
-                                            if (idx >= 0) {
-                                                bubbles[idx] = bubbles[idx].copy(
-                                                    content = split.answer,
-                                                    thinking = split.thinking,
-                                                    meta = if (split.answer.isBlank() && (isThinkingOnly || split.thinking.isNotBlank()))
-                                                        "Thinking..."
-                                                    else "Streaming..."
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    val res = app.routerEngine.routeChat(
-                                        requestedModel = targetModel,
-                                        preferredProviderId = targetProvider,
-                                        messages = apiMessages,
-                                        onStreamDelta = { delta ->
-                                            synchronized(rawContentSb) { rawContentSb.append(delta) }
-                                            pushLiveUpdate(isThinkingOnly = false)
-                                        },
-                                        onThinkingDelta = { tDelta ->
-                                            synchronized(rawContentSb) { rawThinkSb.append(tDelta) }
-                                            pushLiveUpdate(isThinkingOnly = true)
-                                        },
-                                        onConnectionOpen = { conn -> activeConnRef.set(conn) }
-                                    )
-                                    val idx = bubbles.indexOfFirst { it.id == replyId }
-                                    if (idx >= 0) {
-                                        val failoverTag = if (res.failoverCount > 0) " • failover x${res.failoverCount}" else ""
-                                        bubbles[idx] = bubbles[idx].copy(
-                                            content = res.content,
-                                            thinking = res.thinking,
-                                            meta = "${res.providerName} • ${res.modelUsed.substringAfterLast('/')} • ${res.latencyMs}ms$failoverTag"
-                                        )
-                                    }
-                                    persistCurrentChat()
-                                } catch (_: CancellationException) {
-                                    // Handled cleanly by killActiveTask()
-                                } catch (e: Exception) {
-                                    val idx = bubbles.indexOfFirst { it.id == replyId }
-                                    if (idx >= 0) {
-                                        bubbles[idx] = bubbles[idx].copy(
-                                            content = e.message ?: "Request failed",
-                                            meta = "Error"
-                                        )
-                                    }
-                                    persistCurrentChat()
-                                } finally {
-                                    activeConnRef.set(null)
-                                    isSending = false
-                                    activeJob = null
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = ZenIcons.Send,
-                        contentDescription = "Send",
-                        tint = if (canSend) ZenColors.VoidBlack else ZenColors.TextTertiary,
-                        modifier = Modifier.size(18.dp)
-                    )
+            AnimatedContent(
+                targetState = isSending,
+                transitionSpec = {
+                    (scaleIn(ZenMotion.snappySpring()) + fadeIn()) togetherWith
+                        (scaleOut() + fadeOut())
+                },
+                label = "sendStopMorph"
+            ) { sendingNow ->
+                if (sendingNow) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(ZenColors.AccentCoral)
+                            .tactilePress(confirmHaptic = true) { killActiveTask() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = ZenIcons.Stop,
+                            contentDescription = "Stop Task",
+                            tint = ZenColors.VoidBlack,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else {
+                    val canSend = draft.isNotBlank() || pendingAttachment != null
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(if (canSend) ZenColors.AccentMint else ZenColors.SurfaceElevated)
+                            .tactilePress(enabled = canSend, confirmHaptic = true) { sendPrompt() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = ZenIcons.Send,
+                            contentDescription = "Send",
+                            tint = if (canSend) ZenColors.VoidBlack else ZenColors.TextTertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -864,36 +946,80 @@ fun ChatScreen(app: ZenRouteApp) {
         )
     }
 
-    if (showHistoryDialog) {
+    // Flagship ModalBottomSheet for Chat History
+    if (showHistorySheet) {
         val dateFmt = remember { SimpleDateFormat("dd MMM • HH:mm", Locale.getDefault()) }
-        AlertDialog(
-            onDismissRequest = { showHistoryDialog = false },
-            containerColor = ZenColors.SurfaceCardHigh,
-            title = {
+        ModalBottomSheet(
+            onDismissRequest = { showHistorySheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ZenColors.SurfaceSheet,
+            shape = RoundedCornerShape(topStart = ConcentricTokens.SheetRadius, topEnd = ConcentricTokens.SheetRadius),
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 12.dp, bottom = 8.dp)
+                        .width(40.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .background(ZenColors.HairlineTop)
+                )
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = ConcentricTokens.ScreenHorizontalPad)
+                    .padding(bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Chat History", style = ZenType.SectionTitle)
-                    Text(
-                        text = "+ New Chat",
-                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint),
-                        modifier = Modifier.tactilePress {
-                            startNewChat()
-                            showHistoryDialog = false
-                        }
-                    )
+                    Column {
+                        Text("Chat History", style = ZenType.SectionTitle)
+                        Text("${savedSessions.size} saved conversations", style = ZenType.MicroLabel)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                            .background(ZenColors.AccentMintContainer)
+                            .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.4f), RoundedCornerShape(ConcentricTokens.ChipRadius))
+                            .tactilePress(confirmHaptic = true) {
+                                startNewChat()
+                                showHistorySheet = false
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "+ New Chat",
+                            style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
+                        )
+                    }
                 }
-            },
-            text = {
+
                 if (savedSessions.isEmpty()) {
-                    Text("No saved conversations yet. Start chatting and your history will appear here.", style = ZenType.Body)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                            .background(ZenColors.SurfaceLowest)
+                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "No saved conversations yet. Send a prompt and your history appears here automatically.",
+                            style = ZenType.Body
+                        )
+                    }
                 } else {
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 360.dp),
+                            .heightIn(max = 380.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(savedSessions, key = { it.id }) { sess ->
@@ -901,21 +1027,21 @@ fun ChatScreen(app: ZenRouteApp) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
                                     .background(
                                         if (isCurrent) ZenColors.AccentMintContainer else ZenColors.SurfaceLowest
                                     )
                                     .border(
                                         1.dp,
                                         if (isCurrent) ZenColors.AccentMint.copy(alpha = 0.5f) else ZenColors.HairlineMid,
-                                        RoundedCornerShape(ConcentricTokens.InnerCardRadius)
+                                        RoundedCornerShape(ConcentricTokens.HeroInnerRadius)
                                     )
                                     .tactilePress { loadSession(sess) }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Text(
                                         text = sess.title,
                                         style = ZenType.CardTitle.copy(
@@ -929,38 +1055,33 @@ fun ChatScreen(app: ZenRouteApp) {
                                         style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary)
                                     )
                                 }
-                                Icon(
-                                    imageVector = ZenIcons.Trash,
-                                    contentDescription = "Delete Chat",
-                                    tint = ZenColors.AccentCoral,
+                                Box(
                                     modifier = Modifier
-                                        .size(18.dp)
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ZenColors.AccentCoralContainer)
                                         .tactilePress {
                                             app.chatHistoryStore.deleteSession(sess.id)
                                             if (sess.id == sessionId) startNewChat()
-                                        }
-                                )
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = ZenIcons.Trash,
+                                        contentDescription = "Delete Chat",
+                                        tint = ZenColors.AccentCoral,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showHistoryDialog = false }) {
-                    Text("Close", color = ZenColors.AccentMint)
-                }
             }
-        )
+        }
     }
 }
 
-/**
- * Full-width, boxless AI response (Gemini style) with:
- * - Collapsed-by-default Thinking drawer (never pollutes the actual answer)
- * - Rich Markdown rendering (headings, bold, italics, nested bullets, tables, inline code, chemistry/math)
- * - Full-width Downloadable File Cards & 1-tap .zip bundling
- * - Clean minimal footer (Copy, .txt, .md, provider/latency)
- */
 @Composable
 private fun AssistantFullWidthMessage(
     bubble: SavedChatMessage,
@@ -971,7 +1092,6 @@ private fun AssistantFullWidthMessage(
     onShareFile: (ExtractedFile) -> Unit,
     onDownloadZip: (List<ExtractedFile>) -> Unit
 ) {
-    // Also clean any legacy saved messages that had <think> tags stored inside content
     val cleaned = remember(bubble.content, bubble.thinking) {
         ReasoningCleaner.split(bubble.content, bubble.thinking)
     }
@@ -984,18 +1104,17 @@ private fun AssistantFullWidthMessage(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Collapsible Thinking Chip (hidden by default so only the clean answer shows)
         if (cleaned.thinking.isNotBlank() || bubble.meta == "Thinking...") {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
-                        .background(Color(0xFF13161E))
+                        .background(ZenColors.SurfaceCard)
                         .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .tactilePress { showThinking = !showThinking }
-                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                        .padding(horizontal = 11.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
                         imageVector = ZenIcons.Spark,
@@ -1025,22 +1144,43 @@ private fun AssistantFullWidthMessage(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF0D0F14))
-                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(ZenColors.SurfaceLowest)
+                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(14.dp))
                             .padding(12.dp)
                     )
                 }
             }
         }
 
-        // Main Full-Width Formatted Answer (Selectable!)
         if (cleaned.answer.isBlank()) {
             if (bubble.meta == "Routing..." || bubble.meta == "Thinking...") {
-                Text(
-                    text = bubble.meta,
-                    style = ZenType.Body.copy(color = ZenColors.TextTertiary)
+                val pulse = rememberInfiniteTransition(label = "streamPulse")
+                val dotAlpha by pulse.animateFloat(
+                    initialValue = 0.35f,
+                    targetValue = 1f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(650),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "pulseAlpha"
                 )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .graphicsLayer { alpha = dotAlpha }
+                            .clip(CircleShape)
+                            .background(ZenColors.AccentMint)
+                    )
+                    Text(
+                        text = bubble.meta,
+                        style = ZenType.Body.copy(color = ZenColors.TextSecondary)
+                    )
+                }
             }
         } else {
             SelectionContainer {
@@ -1067,7 +1207,6 @@ private fun AssistantFullWidthMessage(
             }
         }
 
-        // Multi-file 1-tap ZIP download button
         if (parsed.files.size >= 2) {
             Box(
                 modifier = Modifier
@@ -1076,7 +1215,7 @@ private fun AssistantFullWidthMessage(
                     .background(ZenColors.AccentMintContainer)
                     .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                     .tactilePress(confirmHaptic = true) { onDownloadZip(parsed.files) }
-                    .padding(vertical = 10.dp),
+                    .padding(vertical = 11.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -1086,7 +1225,6 @@ private fun AssistantFullWidthMessage(
             }
         }
 
-        // Minimal Gemini-style footer actions
         if (bubble.meta.isNotBlank() && bubble.meta != "Routing..." && bubble.meta != "Thinking...") {
             Row(
                 modifier = Modifier
@@ -1147,7 +1285,7 @@ private fun DownloadableFileCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xFF0E1016))
+            .background(ZenColors.SurfaceCard)
             .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(16.dp))
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1173,8 +1311,8 @@ private fun DownloadableFileCard(
                 if (!file.isImage) {
                     Box(
                         modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(9.dp))
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
                             .background(ZenColors.SurfaceCardHigh)
                             .tactilePress(onClick = onCopy),
                         contentAlignment = Alignment.Center
@@ -1184,8 +1322,8 @@ private fun DownloadableFileCard(
                 }
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(9.dp))
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(10.dp))
                         .background(ZenColors.SurfaceCardHigh)
                         .tactilePress(onClick = onShare),
                     contentAlignment = Alignment.Center
@@ -1194,10 +1332,10 @@ private fun DownloadableFileCard(
                 }
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .background(ZenColors.AccentMint)
                         .tactilePress(confirmHaptic = true, onClick = onDownload)
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(

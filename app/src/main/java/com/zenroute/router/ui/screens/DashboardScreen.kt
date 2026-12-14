@@ -43,8 +43,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zenroute.router.BuildConfig
@@ -62,6 +67,7 @@ import com.zenroute.router.ui.components.ExpressiveSurface
 import com.zenroute.router.ui.components.ModelPickerDialog
 import com.zenroute.router.ui.components.ProviderHealthRing
 import com.zenroute.router.ui.components.RouterPowerOrb
+import com.zenroute.router.ui.onboarding.TourAnchors
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.LocalGraphicsTier
 import com.zenroute.router.ui.theme.ZenColors
@@ -80,9 +86,12 @@ import java.io.File
 @Composable
 fun DashboardScreen(
     app: ZenRouteApp,
-    onGoToProviders: () -> Unit
+    onGoToProviders: () -> Unit,
+    onReplayTour: () -> Unit = {},
+    onRegisterAnchor: (String, Rect) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val settings by app.appPrefs.settings.collectAsState()
     val snap by app.routerEngine.snapshot.collectAsState()
@@ -136,7 +145,7 @@ fun DashboardScreen(
         contentPadding = PaddingValues(
             start = ConcentricTokens.ScreenHorizontalPad,
             end = ConcentricTokens.ScreenHorizontalPad,
-            top = 14.dp,
+            top = 12.dp,
             bottom = 112.dp
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -149,7 +158,7 @@ fun DashboardScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (settings.profile.username.isNotBlank())
                             "ZENROUTE • ${settings.profile.username.uppercase()}"
@@ -159,17 +168,45 @@ fun DashboardScreen(
                     Text(text = "Control Center", style = ZenType.DisplayHero)
                 }
 
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
-                        .background(ZenColors.SurfaceCard)
-                        .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = tier.name,
-                        style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary)
-                    )
+                    // Replay Guided Tour button
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                            .background(ZenColors.SurfaceCard)
+                            .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                            .tactilePress(onClick = onReplayTour)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = ZenIcons.Compass,
+                            contentDescription = "Replay App Tour",
+                            tint = ZenColors.AccentMint,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Tour",
+                            style = ZenType.MicroLabel.copy(color = ZenColors.TextPrimary)
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                            .background(ZenColors.SurfaceCard)
+                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = tier.name,
+                            style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary)
+                        )
+                    }
                 }
             }
         }
@@ -179,6 +216,7 @@ fun DashboardScreen(
             ExpressiveSurface(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onGloballyPositioned { onRegisterAnchor(TourAnchors.POWER_ORB, it.boundsInRoot()) }
                     .staggeredEntrance(1),
                 cornerRadius = ConcentricTokens.HeroCardRadius,
                 contentPadding = 18.dp,
@@ -187,8 +225,75 @@ fun DashboardScreen(
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                .background(
+                                    if (snap.isRunning) ZenColors.AccentMintContainer else ZenColors.SurfaceLowest
+                                )
+                                .border(
+                                    1.dp,
+                                    if (snap.isRunning) ZenColors.AccentMint.copy(alpha = 0.45f) else ZenColors.HairlineMid,
+                                    RoundedCornerShape(ConcentricTokens.ChipRadius)
+                                )
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (snap.isRunning) ZenColors.AccentMint else ZenColors.TextTertiary)
+                            )
+                            Text(
+                                text = when {
+                                    snap.isRunning && snap.lanEnabled -> "ONLINE • POCKET LAN"
+                                    snap.isRunning -> "ONLINE • LOOPBACK"
+                                    else -> "LOCAL GATEWAY STANDBY"
+                                },
+                                style = ZenType.MicroLabel.copy(
+                                    color = if (snap.isRunning) ZenColors.AccentMint else ZenColors.TextSecondary
+                                )
+                            )
+                        }
+
+                        if (snap.isRunning) {
+                            val endpoint = "http://127.0.0.1:${settings.port}/v1"
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                    .background(ZenColors.SurfaceLowest)
+                                    .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                    .tactilePress {
+                                        clipboard.setText(AnnotatedString(endpoint))
+                                        Toast.makeText(context, "Copied $endpoint", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ZenIcons.Copy,
+                                    contentDescription = "Copy Endpoint",
+                                    tint = ZenColors.TextSecondary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "/v1",
+                                    style = ZenType.MonoBadge.copy(color = ZenColors.TextPrimary)
+                                )
+                            }
+                        }
+                    }
+
                     RouterPowerOrb(
                         isRunning = snap.isRunning,
                         port = settings.port,
@@ -201,28 +306,15 @@ fun DashboardScreen(
                         }
                     )
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (snap.isRunning) ZenColors.AccentMint else ZenColors.TextTertiary
-                                )
-                        )
-                        Text(
-                            text = snap.recentLog,
-                            style = ZenType.MonoBadge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = snap.recentLog,
+                        style = ZenType.MonoBadge.copy(color = ZenColors.TextPrimary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
 
                     Text(
-                        text = "Local API server for external apps/laptop • Built-in Chat works even when OFF",
+                        text = "Local API server for laptop & external apps • Built-in Chat works even when OFF",
                         style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary)
                     )
                 }
@@ -235,24 +327,27 @@ fun DashboardScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .staggeredEntrance(2),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 BentoMetricCard(
                     label = "SERVED",
                     value = snap.totalRequestsServed.toString(),
                     sub = "${snap.totalFailovers} failovers",
+                    dotColor = ZenColors.AccentMint,
                     modifier = Modifier.weight(1f)
                 )
                 BentoMetricCard(
                     label = "LATENCY",
                     value = if (snap.lastLatencyMs > 0) "${snap.lastLatencyMs}ms" else "—",
                     sub = snap.activeProviderName,
+                    dotColor = ZenColors.AccentBlue,
                     modifier = Modifier.weight(1f)
                 )
                 BentoMetricCard(
                     label = "POOL",
                     value = "$healthyCount/$activeKeyCount",
-                    sub = "ready keys",
+                    sub = if (activeKeyCount == 0) "add keys" else "ready keys",
+                    dotColor = if (healthyCount > 0) ZenColors.AccentMint else ZenColors.AccentAmber,
                     modifier = Modifier
                         .weight(1f)
                         .tactilePress(onClick = onGoToProviders)
@@ -271,7 +366,7 @@ fun DashboardScreen(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "FAVORITE MODELS (ONE-TAP SWITCH)",
+                            text = "FAVORITE MODELS • ONE-TAP SWITCH",
                             style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
                         )
                         Row(
@@ -285,7 +380,7 @@ fun DashboardScreen(
                                 val isCurrent = activeState?.spec?.id == fav.providerId && activeModel == fav.modelId
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                        .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
                                         .background(
                                             if (isCurrent) ZenColors.AccentMintContainer
                                             else ZenColors.SurfaceLowest
@@ -294,14 +389,14 @@ fun DashboardScreen(
                                             width = 1.dp,
                                             color = if (isCurrent) ZenColors.AccentMint.copy(alpha = 0.55f)
                                             else ZenColors.HairlineMid,
-                                            shape = RoundedCornerShape(ConcentricTokens.InnerCardRadius)
+                                            shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius)
                                         )
                                         .tactilePress {
                                             app.appPrefs.setActiveSelection(fav.providerId, fav.modelId)
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                                 ) {
                                     Icon(
                                         imageVector = ZenIcons.StarFilled,
@@ -344,18 +439,51 @@ fun DashboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(text = "ACTIVE PROVIDER & MODEL", style = ZenType.MicroLabel)
-                        Text(
-                            text = "Add Keys →",
-                            style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint),
-                            modifier = Modifier.tactilePress(onClick = onGoToProviders)
-                        )
+                        Row(
+                            modifier = Modifier.tactilePress(onClick = onGoToProviders),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Add Keys",
+                                style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
+                            )
+                            Icon(
+                                imageVector = ZenIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = ZenColors.AccentMint,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
 
                     if (connectedStates.isEmpty()) {
-                        Text(
-                            text = "Connect any free API key in the Keys tab to pick your provider and live models.",
-                            style = ZenType.Body
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                                .background(ZenColors.SurfaceLowest)
+                                .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Connect your first free API key to pick live models and enable automatic 429 failover.",
+                                style = ZenType.Body
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                    .background(ZenColors.AccentMint)
+                                    .tactilePress(confirmHaptic = true, onClick = onGoToProviders)
+                                    .padding(horizontal = 14.dp, vertical = 9.dp)
+                            ) {
+                                Text(
+                                    text = "Open Keys Tab",
+                                    style = ZenType.MicroLabel.copy(color = ZenColors.VoidBlack)
+                                )
+                            }
+                        }
                     } else {
                         Row(
                             modifier = Modifier
@@ -386,7 +514,7 @@ fun DashboardScreen(
                                             }.orEmpty()
                                             app.appPrefs.setActiveSelection(st.spec.id, firstAllowed)
                                         }
-                                        .padding(horizontal = 13.dp, vertical = 8.dp),
+                                        .padding(horizontal = 13.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -413,21 +541,21 @@ fun DashboardScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
                                     .background(ZenColors.SurfaceLowest)
                                     .border(
                                         1.dp,
                                         ZenColors.HairlineTop,
-                                        RoundedCornerShape(ConcentricTokens.InnerCardRadius)
+                                        RoundedCornerShape(ConcentricTokens.HeroInnerRadius)
                                     )
                                     .tactilePress { pickerProvider = activeState.spec }
-                                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
-                                        text = "SELECTED MODEL (${activeState.availableModels.size} LIVE • TAP TO PICK / BLOCK)",
+                                        text = "SELECTED MODEL • ${activeState.availableModels.size} LIVE",
                                         style = ZenType.MicroLabel
                                     )
                                     Text(
@@ -439,12 +567,11 @@ fun DashboardScreen(
                                 }
 
                                 if (activeModel.isNotBlank()) {
-                                    Icon(
-                                        imageVector = if (isFav) ZenIcons.StarFilled else ZenIcons.StarOutline,
-                                        contentDescription = "Toggle Favorite",
-                                        tint = if (isFav) ZenColors.AccentAmber else ZenColors.TextSecondary,
+                                    Box(
                                         modifier = Modifier
-                                            .size(20.dp)
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (isFav) ZenColors.AccentAmberContainer else ZenColors.SurfaceCardHigh)
                                             .tactilePress {
                                                 when (app.appPrefs.toggleFavorite(activeState.spec.id, activeModel)) {
                                                     FavoriteToggleResult.ADDED -> Toast.makeText(context, "Starred in Favorites", Toast.LENGTH_SHORT).show()
@@ -455,8 +582,16 @@ fun DashboardScreen(
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                 }
-                                            }
-                                    )
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isFav) ZenIcons.StarFilled else ZenIcons.StarOutline,
+                                            contentDescription = "Toggle Favorite",
+                                            tint = if (isFav) ZenColors.AccentAmber else ZenColors.TextSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
 
                                 Icon(
@@ -475,7 +610,7 @@ fun DashboardScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Auto-Failover on 429 Limit", style = ZenType.CardTitle)
                                     Text(
-                                        "Falls back to Favorites & healthy keys — strictly skipping blocked models.",
+                                        "Falls back to Favorites & healthy keys, skipping blocked models.",
                                         style = ZenType.Body
                                     )
                                 }
@@ -511,10 +646,10 @@ fun DashboardScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
                             .background(
-                                if (settings.strictPrivacyMode) ZenColors.AccentBlue.copy(alpha = 0.16f)
+                                if (settings.strictPrivacyMode) ZenColors.AccentBlueContainer
                                 else ZenColors.SurfaceCardHigh
                             ),
                         contentAlignment = Alignment.Center
@@ -529,7 +664,7 @@ fun DashboardScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "Strict Privacy Mode", style = ZenType.CardTitle)
                         Text(
-                            text = "Route only to zero-training endpoints (Groq, NVIDIA, Cloudflare, Cerebras, SambaNova).",
+                            text = "Route strictly to zero-training endpoints (Groq, NVIDIA, Cloudflare, Cerebras, SambaNova).",
                             style = ZenType.Body
                         )
                     }
@@ -547,12 +682,72 @@ fun DashboardScreen(
             }
         }
 
+        // Live Provider Health Strip
+        if (connectedStates.isNotEmpty()) {
+            item {
+                ExpressiveSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staggeredEntrance(6)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(text = "CONNECTED PROVIDERS", style = ZenType.MicroLabel)
+                            Text(
+                                text = "Manage Keys →",
+                                style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint),
+                                modifier = Modifier.tactilePress(onClick = onGoToProviders)
+                            )
+                        }
+
+                        connectedStates.forEach { state ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
+                                    .background(ZenColors.SurfaceLowest)
+                                    .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
+                                    .tactilePress { pickerProvider = state.spec }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ProviderHealthRing(
+                                    hasKey = state.hasKey,
+                                    cooldownProgress = state.cooldownProgress(nowMs),
+                                    cooldownSec = state.cooldownRemainingSec(nowMs),
+                                    accentColor = Color(state.spec.accentHex)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(text = state.spec.name, style = ZenType.CardTitle)
+                                    Text(
+                                        text = state.lastError ?: "${state.availableModels.size} models • tap to pick",
+                                        style = ZenType.Body,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = state.lastLatencyMs?.let { "${it}ms" } ?: "${state.totalRequests} req",
+                                    style = ZenType.MonoBadge
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // In-App GitHub Release Updater Card
         item {
             ExpressiveSurface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .staggeredEntrance(6),
+                    .staggeredEntrance(7),
                 accentGlow = if (availableRelease != null) ZenColors.AccentMint else null
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -586,7 +781,6 @@ fun DashboardScreen(
                         )
                     }
 
-                    // Live High-Speed Download Progress Bar
                     downloadProgress?.let { prog ->
                         val frac by animateFloatAsState(
                             targetValue = prog.fraction.coerceIn(0f, 1f),
@@ -626,9 +820,9 @@ fun DashboardScreen(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
                                 .background(ZenColors.SurfaceCardHigh)
-                                .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
                                 .tactilePress(enabled = !isCheckingUpdate && !isDownloading) {
                                     scope.launch {
                                         isCheckingUpdate = true
@@ -651,7 +845,7 @@ fun DashboardScreen(
                                         isCheckingUpdate = false
                                     }
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(vertical = 11.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -664,16 +858,16 @@ fun DashboardScreen(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
-                                    .background(ZenColors.AccentCoral.copy(alpha = 0.2f))
-                                    .border(1.dp, ZenColors.AccentCoral, RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
+                                    .background(ZenColors.AccentCoralContainer)
+                                    .border(1.dp, ZenColors.AccentCoral, RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
                                     .tactilePress {
                                         downloadJob?.cancel()
                                         downloadJob = null
                                         downloadProgress = null
                                         updateStatusText = "Download cancelled"
                                     }
-                                    .padding(vertical = 10.dp),
+                                    .padding(vertical = 11.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("Cancel", style = ZenType.MicroLabel.copy(color = ZenColors.AccentCoral))
@@ -682,7 +876,7 @@ fun DashboardScreen(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
                                     .background(ZenColors.AccentMint)
                                     .tactilePress(confirmHaptic = true) {
                                         val ok = AppUpdater.installApk(context, downloadedApkFile!!)
@@ -694,7 +888,7 @@ fun DashboardScreen(
                                             ).show()
                                         }
                                     }
-                                    .padding(vertical = 10.dp),
+                                    .padding(vertical = 11.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("Install Now", style = ZenType.MicroLabel.copy(color = ZenColors.VoidBlack))
@@ -703,7 +897,7 @@ fun DashboardScreen(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
                                     .background(ZenColors.AccentMint)
                                     .tactilePress(confirmHaptic = true) {
                                         val rel = availableRelease ?: return@tactilePress
@@ -736,71 +930,10 @@ fun DashboardScreen(
                                             )
                                         }
                                     }
-                                    .padding(vertical = 10.dp),
+                                    .padding(vertical = 11.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("Download & Install", style = ZenType.MicroLabel.copy(color = ZenColors.VoidBlack))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Live Provider Health Strip
-        item {
-            ExpressiveSurface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .staggeredEntrance(7)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(text = "CONNECTED PROVIDERS", style = ZenType.MicroLabel)
-                        Text(
-                            text = "Manage Keys →",
-                            style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint),
-                            modifier = Modifier.tactilePress(onClick = onGoToProviders)
-                        )
-                    }
-
-                    if (connectedStates.isEmpty()) {
-                        Text(
-                            text = "No API keys added yet. Tap Manage Keys to connect Groq, OpenRouter, Gemini, NVIDIA NIM, Z.ai, or Cloudflare.",
-                            style = ZenType.Body
-                        )
-                    } else {
-                        connectedStates.forEach { state ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .tactilePress { pickerProvider = state.spec },
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                ProviderHealthRing(
-                                    hasKey = state.hasKey,
-                                    cooldownProgress = state.cooldownProgress(nowMs),
-                                    cooldownSec = state.cooldownRemainingSec(nowMs),
-                                    accentColor = Color(state.spec.accentHex)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(text = state.spec.name, style = ZenType.CardTitle)
-                                    Text(
-                                        text = state.lastError ?: "${state.availableModels.size} models synced • tap to pick/block",
-                                        style = ZenType.Body,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Text(
-                                    text = state.lastLatencyMs?.let { "${it}ms" } ?: "${state.totalRequests} req",
-                                    style = ZenType.MonoBadge
-                                )
                             }
                         }
                     }
@@ -828,12 +961,12 @@ fun DashboardScreen(
         var repoInput by remember { mutableStateOf(settings.updateRepo) }
         AlertDialog(
             onDismissRequest = { showRepoEdit = false },
-            containerColor = ZenColors.SurfaceCardHigh,
+            containerColor = ZenColors.SurfaceSheet,
             title = { Text("GitHub Update Repository", style = ZenType.SectionTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Enter your GitHub repository in owner/repo format so ZenRoute fetches signed APKs from your GitHub Releases.",
+                        "Enter your GitHub repository in owner/repo format so ZenRoute fetches signed APKs from Releases.",
                         style = ZenType.Body
                     )
                     OutlinedTextField(
@@ -874,15 +1007,27 @@ private fun BentoMetricCard(
     label: String,
     value: String,
     sub: String,
+    dotColor: Color,
     modifier: Modifier = Modifier
 ) {
     ExpressiveSurface(
         modifier = modifier,
         cornerRadius = 24.dp,
-        contentPadding = 13.dp
+        contentPadding = 14.dp
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(text = label, style = ZenType.MicroLabel)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Text(text = label, style = ZenType.MicroLabel)
+            }
             Text(text = value, style = ZenType.MetricValue, maxLines = 1)
             Text(
                 text = sub,
