@@ -6,11 +6,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.zenroute.router.ui.onboarding.OnboardingFlow
 import com.zenroute.router.ui.screens.MainScaffold
+import com.zenroute.router.ui.theme.ZenMotion
 import com.zenroute.router.ui.theme.ZenTheme
 
 class MainActivity : ComponentActivity() {
@@ -27,13 +33,24 @@ class MainActivity : ComponentActivity() {
         setContent {
             ZenTheme(graphicsTier = app.graphicsTier) {
                 val settings by app.appPrefs.settings.collectAsState()
-                if (!settings.onboardingDone) {
-                    OnboardingFlow(
-                        appPrefs = app.appPrefs,
-                        onCompleted = { }
-                    )
-                } else {
-                    MainScaffold(app = app)
+                AnimatedContent(
+                    targetState = settings.onboardingDone,
+                    transitionSpec = {
+                        (fadeIn(ZenMotion.settleSpring()) + scaleIn(
+                            initialScale = 0.98f,
+                            animationSpec = ZenMotion.expressiveSpring()
+                        )) togetherWith fadeOut(ZenMotion.settleSpring())
+                    },
+                    label = "rootOnboardingTransition"
+                ) { done ->
+                    if (!done) {
+                        OnboardingFlow(
+                            appPrefs = app.appPrefs,
+                            onCompleted = { }
+                        )
+                    } else {
+                        MainScaffold(app = app)
+                    }
                 }
             }
         }
