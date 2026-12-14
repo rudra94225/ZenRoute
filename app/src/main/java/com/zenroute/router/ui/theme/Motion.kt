@@ -22,24 +22,34 @@ import kotlinx.coroutines.delay
 
 object ZenMotion {
     fun <T> expressiveSpring() = spring<T>(
-        dampingRatio = 0.72f,
-        stiffness = 380f
+        dampingRatio = 0.74f,
+        stiffness = 390f
     )
 
     fun <T> snappySpring() = spring<T>(
         dampingRatio = Spring.DampingRatioMediumBouncy,
-        stiffness = 520f
+        stiffness = 560f
     )
 
     fun <T> settleSpring() = spring<T>(
-        dampingRatio = 0.86f,
-        stiffness = 300f
+        dampingRatio = 0.88f,
+        stiffness = 320f
+    )
+
+    fun <T> spatialBounce() = spring<T>(
+        dampingRatio = 0.66f,
+        stiffness = 340f
     )
 }
 
 object ZenHaptics {
     fun tick(view: View) {
-        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            HapticFeedbackConstants.SEGMENT_TICK
+        } else {
+            HapticFeedbackConstants.CLOCK_TICK
+        }
+        view.performHapticFeedback(code)
     }
 
     fun confirm(view: View) {
@@ -50,10 +60,19 @@ object ZenHaptics {
         }
         view.performHapticFeedback(code)
     }
+
+    fun reject(view: View) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.REJECT
+        } else {
+            HapticFeedbackConstants.LONG_PRESS
+        }
+        view.performHapticFeedback(code)
+    }
 }
 
 /**
- * Hardware-accelerated press scale-down (0.96f) with interruptible spring rebound + crisp haptic tick.
+ * Hardware-accelerated press scale-down with interruptible spring rebound + synced micro-haptics.
  */
 fun Modifier.tactilePress(
     enabled: Boolean = true,
@@ -69,11 +88,17 @@ fun Modifier.tactilePress(
         animationSpec = ZenMotion.snappySpring(),
         label = "tactileScale"
     )
+    val pressAlpha by animateFloatAsState(
+        targetValue = if (isPressed && enabled) 0.88f else 1f,
+        animationSpec = ZenMotion.settleSpring(),
+        label = "tactileAlpha"
+    )
 
     this
         .graphicsLayer {
             scaleX = scale
             scaleY = scale
+            alpha = if (enabled) pressAlpha else 0.52f
         }
         .clickable(
             enabled = enabled,
@@ -86,12 +111,12 @@ fun Modifier.tactilePress(
 }
 
 /**
- * Staggered entrance animating strictly GPU-accelerated properties (translationY + alpha).
+ * Staggered entrance animating strictly GPU-accelerated properties (translationY + scale + alpha).
  */
 fun Modifier.staggeredEntrance(index: Int): Modifier = composed {
     var visible by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        delay((index * 42L).coerceAtMost(240L))
+        delay((index * 36L).coerceAtMost(200L))
         visible = true
     }
     val progress by animateFloatAsState(
@@ -100,7 +125,11 @@ fun Modifier.staggeredEntrance(index: Int): Modifier = composed {
         label = "stagger_$index"
     )
     this.graphicsLayer {
-        alpha = progress.coerceIn(0f, 1f)
-        translationY = (1f - progress) * 28f
+        val p = progress.coerceIn(0f, 1f)
+        alpha = p
+        translationY = (1f - p) * 20f
+        val s = 0.975f + 0.025f * p
+        scaleX = s
+        scaleY = s
     }
 }

@@ -9,8 +9,8 @@ import androidx.compose.ui.graphics.ShaderBrush
 
 /**
  * Restrained GPU AGSL Shaders for Android 13+ (ULTRA tier).
- * Avoids heavy full-screen blur passes; renders crisp micro-specular edge light and
- * subtle breathing status aura with negligible GPU cost.
+ * Renders crisp Liquid Glass specular top-edge refraction and a silky orbital aura
+ * with negligible GPU cost and zero heavy blur passes.
  */
 object ZenShaders {
 
@@ -22,17 +22,18 @@ object ZenShaders {
 
         half4 main(float2 fragCoord) {
             float2 uv = fragCoord / max(iResolution, float2(1.0));
-            float2 center = float2(0.5, 0.44);
+            float2 center = float2(0.5, 0.48);
             float2 d = (uv - center) * float2(iResolution.x / max(iResolution.y, 1.0), 1.0);
             float dist = length(d);
+            float angle = atan(d.y, d.x);
 
-            float wave = 0.5 + 0.5 * sin(iTime * 1.9 - dist * 5.0);
-            float core = exp(-dist * (3.8 - 0.6 * iActive));
-            float rim = exp(-abs(dist - 0.36) * 14.0) * (0.28 + 0.22 * wave) * iActive;
+            float wave = 0.5 + 0.5 * sin(iTime * 1.8 - dist * 5.2 + cos(angle * 2.0) * 0.4);
+            float core = exp(-dist * (3.6 - 0.55 * iActive));
+            float rim = exp(-abs(dist - 0.37) * 15.0) * (0.28 + 0.24 * wave) * iActive;
 
-            float intensity = (core * (0.12 + 0.16 * iActive) + rim) * 0.85;
+            float intensity = (core * (0.11 + 0.17 * iActive) + rim) * 0.88;
             half3 col = half3(iAccent.rgb) * half(intensity);
-            return half4(col, half(clamp(intensity, 0.0, 0.45)));
+            return half4(col, half(clamp(intensity, 0.0, 0.48)));
         }
     """
 
@@ -42,10 +43,11 @@ object ZenShaders {
 
         half4 main(float2 fragCoord) {
             float2 uv = fragCoord / max(iResolution, float2(1.0));
-            float topEdge = exp(-uv.y * 14.0) * 0.14;
+            float topEdge = exp(-uv.y * 15.0) * 0.13;
+            float leftEdge = exp(-uv.x * 16.0) * exp(-uv.y * 4.5) * 0.05;
             float sweepX = fract(iPhase) * 1.6 - 0.3;
-            float sheen = exp(-pow((uv.x - sweepX) * 4.2, 2.0)) * exp(-uv.y * 5.5) * 0.07;
-            float alpha = clamp(topEdge + sheen, 0.0, 0.22);
+            float sheen = exp(-pow((uv.x - sweepX) * 4.0, 2.0)) * exp(-uv.y * 5.2) * 0.065;
+            float alpha = clamp(topEdge + leftEdge + sheen, 0.0, 0.22);
             return half4(half3(1.0), half(alpha));
         }
     """

@@ -452,6 +452,22 @@ object ZenIcons {
             }
         }
     }
+
+    val ChevronRight: ImageVector by lazy {
+        strokeIcon("ChevronRight") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.1f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(9f, 6f)
+                lineTo(15f, 12f)
+                lineTo(9f, 18f)
+            }
+        }
+    }
+
     val ArrowDown: ImageVector by lazy {
         strokeIcon("ArrowDown") {
             path(
@@ -465,6 +481,178 @@ object ZenIcons {
                 moveTo(6.5f, 13.5f)
                 lineTo(12f, 19f)
                 lineTo(17.5f, 13.5f)
+            }
+        }
+    }
+
+    val Close: ImageVector by lazy {
+        strokeIcon("Close") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.1f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(6.5f, 6.5f)
+                lineTo(17.5f, 17.5f)
+                moveTo(17.5f, 6.5f)
+                lineTo(6.5f, 17.5f)
+            }
+        }
+    }
+
+    val Compass: ImageVector by lazy {
+        strokeIcon("Compass") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(21f, 12f)
+                arcToRelative(9f, 9f, 0f, true, false, -18f, 0f)
+                arcToRelative(9f, 9f, 0f, true, false, 18f, 0f)
+                moveTo(15.2f, 8.8f)
+                lineTo(13.4f, 13.4f)
+                lineTo(8.8f, 15.2f)
+                lineTo(10.6f, 10.6f)
+                close()
+            }
+        }
+    }
+
+    val Power: ImageVector by lazy {
+        strokeIcon("Power") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3.5f)
+                lineTo(12f, 11.5f)
+                moveTo(16.8f, 6.6f)
+                arcToRelative(7.2f, 7.2f, 0f, true, true, -9.6f, 0f)
+            }
+        }
+    }
+
+    val Search: ImageVector by lazy {
+        strokeIcon("Search") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(17.5f, 11f)
+                arcToRelative(6.5f, 6.5f, 0f, true, false, -13f, 0f)
+                arcToRelative(6.5f, 6.5f, 0f, true, false, 13f, 0f)
+                moveTo(16f, 16f)
+                lineTo(20.5f, 20.5f)
+            }
+        }
+    }
+
+    val Eye: ImageVector by lazy {
+        strokeIcon("Eye") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(2.5f, 12f)
+                curveTo(5f, 7.5f, 8.3f, 5.5f, 12f, 5.5f)
+                curveTo(15.7f, 5.5f, 19f, 7.5f, 21.5f, 12f)
+                curveTo(19f, 16.5f, 15.7f, 18.5f, 12f, 18.5f)
+                curveTo(8.3f, 18.5f, 5f, 16.5f, 2.5f, 12f)
+                close()
+                moveTo(14.5f, 12f)
+                arcToRelative(2.5f, 2.5f, 0f, true, false, -5f, 0f)
+                arcToRelative(2.5f, 2.5f, 0f, true, false, 5f, 0f)
+            }
+        }
+    }
+
+    val EyeOff: ImageVector by lazy {
+        strokeIcon("EyeOff") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(3.5f, 3.5f)
+                lineTo(20.5f, 20.5f)
+                moveTo(9.5f, 5.9f)
+                curveTo(10.3f, 5.6f, 11.1f, 5.5f, 12f, 5.5f)
+                curveTo(15.7f, 5.5f, 19f, 7.5f, 21.5f, 12f)
+                curveTo(20.5f, 13.8f, 19.2f, 15.3f, 17.7f, 16.3f)
+                moveTo(6.3f, 7.7f)
+                curveTo(4.8f, 8.7f, 3.5f, 10.2f, 2.5f, 12f)
+                curveTo(5f, 16.5f, 8.3f, 18.5f, 12f, 18.5f)
+                curveTo(13.2f, 18.5f, 14.3f, 18.3f, 15.4f, 17.8f)
+            }
+        }
+    }
+
+    val InstallPackage: ImageVector by lazy {
+        strokeIcon("InstallPackage") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 3.5f)
+                lineTo(19.5f, 7.5f)
+                lineTo(19.5f, 16.5f)
+                lineTo(12f, 20.5f)
+                lineTo(4.5f, 16.5f)
+                lineTo(4.5f, 7.5f)
+                close()
+                moveTo(12f, 9f)
+                lineTo(12f, 15f)
+                moveTo(9.5f, 12.8f)
+                lineTo(12f, 15.3f)
+                lineTo(14.5f, 12.8f)
+            }
+        }
+    }
+
+    val ArrowUpRight: ImageVector by lazy {
+        strokeIcon("ArrowUpRight") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(7f, 17f)
+                lineTo(17f, 7f)
+                moveTo(9f, 7f)
+                lineTo(17f, 7f)
+                lineTo(17f, 15f)
+            }
+        }
+    }
+
+    val Wifi: ImageVector by lazy {
+        strokeIcon("Wifi") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(3.5f, 9.5f)
+                curveTo(8.2f, 5.2f, 15.8f, 5.2f, 20.5f, 9.5f)
+                moveTo(6.8f, 13f)
+                curveTo(9.7f, 10.3f, 14.3f, 10.3f, 17.2f, 13f)
+                moveTo(10.1f, 16.4f)
+                curveTo(11.2f, 15.4f, 12.8f, 15.4f, 13.9f, 16.4f)
+                moveTo(12f, 19.3f)
+                lineTo(12.01f, 19.3f)
             }
         }
     }

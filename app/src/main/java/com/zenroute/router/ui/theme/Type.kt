@@ -12,7 +12,7 @@ object ZenType {
         fontWeight = FontWeight.Bold,
         fontSize = 30.sp,
         lineHeight = 36.sp,
-        letterSpacing = (-0.8).sp,
+        letterSpacing = (-0.9).sp,
         color = ZenColors.TextPrimary
     )
 
@@ -21,15 +21,15 @@ object ZenType {
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
-        letterSpacing = (-0.4).sp,
+        letterSpacing = (-0.45).sp,
         color = ZenColors.TextPrimary
     )
 
     val CardTitle = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
+        fontSize = 15.5.sp,
+        lineHeight = 21.sp,
         letterSpacing = (-0.2).sp,
         color = ZenColors.TextPrimary
     )
@@ -42,12 +42,21 @@ object ZenType {
         color = ZenColors.TextSecondary
     )
 
+    val ButtonLabel = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.15).sp,
+        color = ZenColors.TextPrimary
+    )
+
     val MicroLabel = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
         fontSize = 11.sp,
         lineHeight = 14.sp,
-        letterSpacing = 0.8.sp,
+        letterSpacing = 0.85.sp,
         color = ZenColors.TextTertiary
     )
 
@@ -57,7 +66,7 @@ object ZenType {
         fontWeight = FontWeight.Bold,
         fontSize = 22.sp,
         lineHeight = 26.sp,
-        letterSpacing = (-0.5).sp,
+        letterSpacing = (-0.6).sp,
         fontFeatureSettings = "tnum",
         color = ZenColors.TextPrimary
     )
@@ -77,5 +86,6 @@ val ZenMaterialTypography = Typography(
     titleLarge = ZenType.SectionTitle,
     titleMedium = ZenType.CardTitle,
     bodyMedium = ZenType.Body,
+    labelLarge = ZenType.ButtonLabel,
     labelSmall = ZenType.MicroLabel
 )
