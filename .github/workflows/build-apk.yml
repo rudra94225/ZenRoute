@@ -29,7 +29,19 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Decode Release Keystore (If Configured)
+      - name: Compute Release Version (Tag Aware)
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+            echo "APP_VERSION_NAME=${TAG_VER}" >> "$GITHUB_ENV"
+            # Monotonic versionCode: base 100 + run_number ensures every future tag upgrades cleanly
+            echo "APP_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+            echo "Tag build detected: versionName=${TAG_VER}, versionCode=$((100 + GITHUB_RUN_NUMBER))"
+          else
+            echo "Branch/manual build: using default version from app/build.gradle.kts"
+          fi
+
+      - name: Decode Release Keystore (Required for Update Compatibility)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -43,7 +55,7 @@ jobs:
               exit 1
             fi
           else
-            echo "KEYSTORE_BASE64 not set; release build will fall back to temporary debug signing."
+            echo "::warning::KEYSTORE_BASE64 secret is NOT set! Without a permanent keystore, Android will show Package Conflict on future updates."
           fi
 
       - name: Build Debug APK
@@ -79,6 +91,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.apk
+          files: dist/ZenRoute-release-signed.apk
           generate_release_notes: true
-          
