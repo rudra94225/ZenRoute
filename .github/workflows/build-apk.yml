@@ -1,17 +1,30 @@
 name: Build ZenRoute APK
 
 on:
-  push:
-    branches: [ "main", "master" ]
-    tags: [ "v*" ]
   workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Release version (e.g. 1.3.0)"
+        required: true
+        default: "1.3.0"
+        type: string
+      publish_release:
+        description: "Publish APK to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+      release_notes:
+        description: "Optional release notes (leave blank to auto-generate)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: Compile & Package APK
+    name: Compile & Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -29,17 +42,20 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Compute Release Version (Tag Aware)
+      - name: Compute Version & Tag
+        env:
+          RAW_VERSION: ${{ inputs.version_name }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG_VER="${GITHUB_REF#refs/tags/v}"
-            echo "APP_VERSION_NAME=${TAG_VER}" >> "$GITHUB_ENV"
-            # Monotonic versionCode: base 100 + run_number ensures every future tag upgrades cleanly
-            echo "APP_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
-            echo "Tag build detected: versionName=${TAG_VER}, versionCode=$((100 + GITHUB_RUN_NUMBER))"
-          else
-            echo "Branch/manual build: using default version from app/build.gradle.kts"
+          CLEAN_VER=$(printf '%s' "$RAW_VERSION" | tr -d '[:space:]' | sed 's/^[vV]//')
+          if [ -z "$CLEAN_VER" ]; then
+            CLEAN_VER="1.3.0"
           fi
+          TAG_NAME="v${CLEAN_VER}"
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          echo "APP_VERSION_NAME=${CLEAN_VER}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "Building ZenRoute ${TAG_NAME} (versionName=${CLEAN_VER}, versionCode=${VERSION_CODE})"
 
       - name: Decode Release Keystore (Required for Update Compatibility)
         env:
@@ -55,7 +71,7 @@ jobs:
               exit 1
             fi
           else
-            echo "::warning::KEYSTORE_BASE64 secret is NOT set! Without a permanent keystore, Android will show Package Conflict on future updates."
+            echo "::warning::KEYSTORE_BASE64 secret is NOT set! Without a permanent keystore, Android will show Package Conflict on updates."
           fi
 
       - name: Build Debug APK
@@ -78,7 +94,11 @@ jobs:
             keytool -printcert -jarfile dist/ZenRoute-release-signed.apk | grep -E "Owner:|Valid from:|SHA256:" || true
           elif [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
             cp app/build/outputs/apk/release/app-release-unsigned.apk dist/ZenRoute-release-unsigned.apk
+          else
+            echo "::error::No release APK was produced."
+            exit 1
           fi
+          ls -lh dist/
 
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
@@ -87,9 +107,16 @@ jobs:
           path: dist/*.apk
           retention-days: 30
 
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: ZenRoute ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
+          body: ${{ inputs.release_notes }}
+          generate_release_notes: ${{ inputs.release_notes == '' }}
+          make_latest: "true"
           files: dist/ZenRoute-release-signed.apk
-          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
