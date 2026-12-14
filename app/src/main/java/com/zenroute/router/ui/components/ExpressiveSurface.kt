@@ -11,7 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -34,7 +34,7 @@ fun ExpressiveSurface(
     content: @Composable BoxScope.() -> Unit
 ) {
     val tier = LocalGraphicsTier.current
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
 
     val fillBrush = remember(containerColor) {
         if (containerColor == ZenColors.SurfaceCard) {
@@ -78,36 +78,37 @@ fun ExpressiveSurface(
         modifier = modifier
             .clip(shape)
             .background(fillBrush)
-            .drawBehind {
-                if (accentGlow != null && tier != GraphicsTier.LITE) {
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                accentGlow.copy(alpha = 0.10f),
-                                Color.Transparent
-                            ),
-                            center = Offset(size.width * 0.18f, 0f),
-                            radius = size.maxDimension * 0.72f
-                        )
+            .drawWithCache {
+                val glowBrush = if (accentGlow != null && tier != GraphicsTier.LITE) {
+                    Brush.radialGradient(
+                        colors = listOf(
+                            accentGlow.copy(alpha = 0.10f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.18f, 0f),
+                        radius = size.maxDimension.coerceAtLeast(1f) * 0.72f
                     )
-                }
-                if (elevatedGlassEdge) {
+                } else null
+
+                val sheenBrush = if (elevatedGlassEdge) {
                     if (specularShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        val brush = ZenShaders.specularBrush(
+                        ZenShaders.specularBrush(
                             shader = specularShader,
                             width = size.width,
                             height = size.height,
                             phase = 0.28f
                         )
-                        drawRect(brush = brush)
                     } else if (tier != GraphicsTier.LITE) {
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0f to ZenColors.GlassSheenTop,
-                                0.24f to Color.Transparent
-                            )
+                        Brush.verticalGradient(
+                            0f to ZenColors.GlassSheenTop,
+                            0.24f to Color.Transparent
                         )
-                    }
+                    } else null
+                } else null
+
+                onDrawBehind {
+                    if (glowBrush != null) drawRect(brush = glowBrush)
+                    if (sheenBrush != null) drawRect(brush = sheenBrush)
                 }
             }
             .border(width = 1.dp, brush = borderBrush, shape = shape)

@@ -1,7 +1,6 @@
 package com.zenroute.router.ui.components
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
@@ -9,6 +8,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -45,45 +45,48 @@ fun ProviderHealthRing(
     }
 
     Box(
-        modifier = modifier.size(44.dp),
+        modifier = modifier
+            .size(44.dp)
+            .drawWithCache {
+                val strokePx = 3.dp.toPx()
+                val pad = strokePx / 2f
+                val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                val topLeft = Offset(pad, pad)
+                val innerRadius = (size.minDimension - strokePx * 2f) / 2f
+                val trackStroke = Stroke(width = strokePx)
+                val activeStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+
+                onDrawBehind {
+                    if (hasKey) {
+                        drawCircle(
+                            color = ringColor.copy(alpha = 0.09f),
+                            radius = innerRadius
+                        )
+                    }
+                    drawArc(
+                        color = Color.White.copy(alpha = 0.08f),
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = trackStroke
+                    )
+                    if (animatedSweep > 0f) {
+                        drawArc(
+                            color = ringColor,
+                            startAngle = -90f,
+                            sweepAngle = 360f * animatedSweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = activeStroke
+                        )
+                    }
+                }
+            },
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.size(44.dp)) {
-            val strokePx = 3.dp.toPx()
-            val pad = strokePx / 2f
-            val arcSize = Size(size.width - strokePx, size.height - strokePx)
-            val topLeft = Offset(pad, pad)
-
-            if (hasKey) {
-                drawCircle(
-                    color = ringColor.copy(alpha = 0.09f),
-                    radius = (size.minDimension - strokePx * 2f) / 2f
-                )
-            }
-
-            drawArc(
-                color = Color.White.copy(alpha = 0.08f),
-                startAngle = 0f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokePx)
-            )
-
-            if (animatedSweep > 0f) {
-                drawArc(
-                    color = ringColor,
-                    startAngle = -90f,
-                    sweepAngle = 360f * animatedSweep,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                )
-            }
-        }
-
         Text(
             text = when {
                 !hasKey -> "—"
@@ -91,7 +94,7 @@ fun ProviderHealthRing(
                 else -> "OK"
             },
             style = ZenType.MonoBadge.copy(
-                fontSize = 10.sp,
+                fontSize = 10.5.sp,
                 color = when {
                     !hasKey -> ZenColors.TextTertiary
                     cooldownSec > 0 -> ZenColors.AccentAmber

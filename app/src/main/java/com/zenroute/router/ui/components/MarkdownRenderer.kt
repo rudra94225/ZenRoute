@@ -7,14 +7,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -23,6 +19,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
@@ -30,7 +29,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -41,34 +39,29 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
+import com.zenroute.router.ui.theme.ZenExtendedColors
+import com.zenroute.router.ui.theme.ZenExtendedType
 
 private sealed class MdBlock {
-    data class Heading(val level: Int, val text: String) : MdBlock()
-    data class Paragraph(val text: String) : MdBlock()
-    data class BulletItem(val indentLevel: Int, val text: String) : MdBlock()
-    data class OrderedItem(val indentLevel: Int, val marker: String, val text: String) : MdBlock()
-    data class Quote(val text: String) : MdBlock()
+    data class Heading(val level: Int, val styled: AnnotatedString) : MdBlock()
+    data class Paragraph(val styled: AnnotatedString) : MdBlock()
+    data class BulletItem(val indentLevel: Int, val styled: AnnotatedString) : MdBlock()
+    data class OrderedItem(val indentLevel: Int, val marker: String, val styled: AnnotatedString) : MdBlock()
+    data class Quote(val styled: AnnotatedString) : MdBlock()
     data class Table(
-        val headers: List<String>,
+        val headers: List<AnnotatedString>,
         val alignments: List<TextAlign>,
-        val rows: List<List<String>>
+        val rows: List<List<AnnotatedString>>
     ) : MdBlock()
     data object Divider : MdBlock()
 }
 
-private val BODY_STYLE = TextStyle(
-    fontFamily = FontFamily.SansSerif,
-    fontWeight = FontWeight.Normal,
-    fontSize = 15.5.sp,
-    lineHeight = 24.sp,
-    color = Color(0xFFECEFF6)
-)
-
 /**
- * Lightweight, zero-dependency Markdown renderer crafted for Gemini-like full-width reading:
- * Supports H1-H6 headings, nested bold/italic/code/strikethrough/links, nested bullets,
- * ordered lists, blockquotes, dividers, mathematically column-aligned scrollable tables,
+ * Lightweight, zero-dependency Markdown renderer with pre-memoized inline AnnotatedStrings:
+ * Supports H1-H6 headings, nested bold/italic/code/strikethrough/links, nested lists,
+ * blockquotes without IntrinsicSize pitfalls, dividers, mathematically column-aligned tables,
  * and inline chemistry/math cleanup.
  */
 @Composable
@@ -86,27 +79,27 @@ fun MarkdownText(
             when (block) {
                 is MdBlock.Heading -> {
                     val style = when (block.level) {
-                        1 -> BODY_STYLE.copy(
+                        1 -> ZenExtendedType.ChatBody.copy(
                             fontSize = 23.sp,
                             lineHeight = 30.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = (-0.4).sp,
                             color = ZenColors.TextPrimary
                         )
-                        2 -> BODY_STYLE.copy(
+                        2 -> ZenExtendedType.ChatBody.copy(
                             fontSize = 19.sp,
                             lineHeight = 26.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.25).sp,
                             color = ZenColors.TextPrimary
                         )
-                        3 -> BODY_STYLE.copy(
+                        3 -> ZenExtendedType.ChatBody.copy(
                             fontSize = 17.sp,
                             lineHeight = 24.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = ZenColors.TextPrimary
                         )
-                        else -> BODY_STYLE.copy(
+                        else -> ZenExtendedType.ChatBody.copy(
                             fontSize = 15.5.sp,
                             lineHeight = 22.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -114,7 +107,7 @@ fun MarkdownText(
                         )
                     }
                     Text(
-                        text = renderInline(block.text),
+                        text = block.styled,
                         style = style,
                         modifier = Modifier.padding(top = if (block.level <= 2) 6.dp else 3.dp)
                     )
@@ -122,8 +115,8 @@ fun MarkdownText(
 
                 is MdBlock.Paragraph -> {
                     Text(
-                        text = renderInline(block.text),
-                        style = BODY_STYLE
+                        text = block.styled,
+                        style = ZenExtendedType.ChatBody
                     )
                 }
 
@@ -143,14 +136,14 @@ fun MarkdownText(
                     ) {
                         Text(
                             text = marker,
-                            style = BODY_STYLE.copy(
+                            style = ZenExtendedType.ChatBody.copy(
                                 color = if (level == 0) ZenColors.TextPrimary else ZenColors.TextSecondary,
                                 fontWeight = FontWeight.Bold
                             )
                         )
                         Text(
-                            text = renderInline(block.text),
-                            style = BODY_STYLE,
+                            text = block.styled,
+                            style = ZenExtendedType.ChatBody,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -167,42 +160,41 @@ fun MarkdownText(
                     ) {
                         Text(
                             text = block.marker,
-                            style = BODY_STYLE.copy(
+                            style = ZenExtendedType.ChatBody.copy(
                                 color = ZenColors.TextPrimary,
                                 fontWeight = FontWeight.SemiBold
                             )
                         )
                         Text(
-                            text = renderInline(block.text),
-                            style = BODY_STYLE,
+                            text = block.styled,
+                            style = ZenExtendedType.ChatBody,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
 
                 is MdBlock.Quote -> {
-                    Row(
+                    val barColor = ZenColors.AccentMint.copy(alpha = 0.78f)
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF10131A))
-                            .padding(end = 12.dp, top = 8.dp, bottom = 8.dp)
+                            .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                            .background(ZenExtendedColors.SurfaceQuote)
+                            .drawBehind {
+                                drawRect(
+                                    color = barColor,
+                                    topLeft = Offset.Zero,
+                                    size = Size(3.dp.toPx(), size.height)
+                                )
+                            }
+                            .padding(start = 15.dp, end = 12.dp, top = 9.dp, bottom = 9.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .fillMaxHeight()
-                                .background(ZenColors.AccentMint.copy(alpha = 0.75f))
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = renderInline(block.text),
-                            style = BODY_STYLE.copy(
+                            text = block.styled,
+                            style = ZenExtendedType.ChatBody.copy(
                                 color = ZenColors.TextSecondary,
                                 fontStyle = FontStyle.Italic
-                            ),
-                            modifier = Modifier.weight(1f)
+                            )
                         )
                     }
                 }
@@ -230,36 +222,36 @@ fun MarkdownText(
 }
 
 /**
- * True grid-measured Markdown table:
- * Computes one shared locked pixel width per column across the header and EVERY row,
- * stretches proportionally to fill the viewport when narrow, and scrolls horizontally
- * in perfect lockstep with full-width header/row stripes and crisp column hairlines when wide.
+ * Grid-measured Markdown table:
+ * Computes one shared locked pixel width per column across the header and every row,
+ * stretches proportionally when narrow, and scrolls horizontally in perfect lockstep when wide.
  */
 @Composable
 private fun MarkdownTableView(
-    headers: List<String>,
+    headers: List<AnnotatedString>,
     alignments: List<TextAlign>,
-    rows: List<List<String>>
+    rows: List<List<AnnotatedString>>
 ) {
     val colCount = remember(headers, rows) {
         maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)
     }
     if (colCount == 0) return
 
+    val emptyAnnotated = remember { AnnotatedString("") }
     val allRows = remember(headers, rows, colCount) {
-        val normalizedHeader = List(colCount) { c -> headers.getOrElse(c) { "" } }
-        val normalizedBody = rows.map { r -> List(colCount) { c -> r.getOrElse(c) { "" } } }
+        val normalizedHeader = List(colCount) { c -> headers.getOrElse(c) { emptyAnnotated } }
+        val normalizedBody = rows.map { r -> List(colCount) { c -> r.getOrElse(c) { emptyAnnotated } } }
         listOf(normalizedHeader) + normalizedBody
     }
     val rowCount = allRows.size
-    val shape = RoundedCornerShape(14.dp)
+    val shape = remember { RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp) }
     val density = LocalDensity.current
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(Color(0xFF0D0F14))
+            .background(ZenExtendedColors.SurfaceTableCanvas)
             .border(1.dp, ZenColors.HairlineMid, shape)
     ) {
         val safeViewportDp = if (maxWidth != Dp.Infinity && maxWidth > 0.dp) maxWidth else 320.dp
@@ -275,28 +267,24 @@ private fun MarkdownTableView(
         ) {
             Layout(
                 content = {
-                    // 1. Row background surfaces (0 until rowCount)
                     for (r in 0 until rowCount) {
                         val bg = when {
-                            r == 0 -> Color(0xFF171B24)
-                            r % 2 == 0 -> Color(0xFF11141C)
+                            r == 0 -> ZenExtendedColors.SurfaceTableHeader
+                            r % 2 == 0 -> ZenExtendedColors.SurfaceTableStripe
                             else -> Color.Transparent
                         }
                         Box(modifier = Modifier.background(bg))
                     }
 
-                    // 2. Horizontal row dividers (rowCount - 1)
                     for (r in 1 until rowCount) {
                         val divColor = if (r == 1) ZenColors.HairlineTop else ZenColors.HairlineMid
                         Box(modifier = Modifier.background(divColor))
                     }
 
-                    // 3. Vertical column hairlines (colCount - 1)
                     for (c in 1 until colCount) {
-                        Box(modifier = Modifier.background(Color.White.copy(alpha = 0.06f)))
+                        Box(modifier = Modifier.background(ZenExtendedColors.TableDividerVertical))
                     }
 
-                    // 4. All table cells (rowCount * colCount)
                     for (r in 0 until rowCount) {
                         val isHeader = r == 0
                         val rowCells = allRows[r]
@@ -315,22 +303,9 @@ private fun MarkdownTableView(
                                 contentAlignment = boxAlign
                             ) {
                                 Text(
-                                    text = renderInline(rowCells[c]),
+                                    text = rowCells[c],
                                     textAlign = align,
-                                    style = if (isHeader) {
-                                        BODY_STYLE.copy(
-                                            fontSize = 13.5.sp,
-                                            lineHeight = 19.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = ZenColors.TextPrimary
-                                        )
-                                    } else {
-                                        BODY_STYLE.copy(
-                                            fontSize = 13.5.sp,
-                                            lineHeight = 19.5.sp,
-                                            color = ZenColors.TextSecondary
-                                        )
-                                    }
+                                    style = if (isHeader) ZenExtendedType.TableHeader else ZenExtendedType.TableCell
                                 )
                             }
                         }
@@ -342,7 +317,6 @@ private fun MarkdownTableView(
                 val vDivStart = hDivStart + (rowCount - 1)
                 val cellStart = vDivStart + (colCount - 1)
 
-                // Step 1: Compute one unified column width across header + all body rows
                 val colWidths = IntArray(colCount) { c ->
                     var widest = minColPx
                     for (r in 0 until rowCount) {
@@ -353,7 +327,6 @@ private fun MarkdownTableView(
                     widest.coerceIn(minColPx, maxColPx)
                 }
 
-                // Step 2: If narrow, stretch proportionally to fill the full card width cleanly
                 val naturalTotal = colWidths.sum()
                 if (naturalTotal in 1 until viewportWidthPx) {
                     val extra = viewportWidthPx - naturalTotal
@@ -371,7 +344,6 @@ private fun MarkdownTableView(
 
                 val totalWidth = colWidths.sum().coerceAtLeast(viewportWidthPx)
 
-                // Step 3: Measure every cell once with the exact locked column width
                 val cellPlaceables = Array(rowCount) { r ->
                     Array(colCount) { c ->
                         val m = measurables[cellStart + r * colCount + c]
@@ -386,7 +358,6 @@ private fun MarkdownTableView(
                     }
                 }
 
-                // Step 4: Compute exact height of each row
                 val rowHeights = IntArray(rowCount) { r ->
                     var maxH = 0
                     for (c in 0 until colCount) {
@@ -397,7 +368,6 @@ private fun MarkdownTableView(
                 }
                 val totalHeight = rowHeights.sum()
 
-                // Step 5: Measure full-width row backgrounds & grid dividers
                 val rowBgPlaceables = Array(rowCount) { r ->
                     measurables[rowBgStart + r].measure(Constraints.fixed(totalWidth, rowHeights[r]))
                 }
@@ -408,7 +378,6 @@ private fun MarkdownTableView(
                     measurables[vDivStart + i].measure(Constraints.fixed(dividerPx, totalHeight))
                 }
 
-                // Step 6: Place everything on locked pixel coordinates
                 layout(totalWidth, totalHeight) {
                     var y = 0
                     for (r in 0 until rowCount) {
@@ -449,7 +418,7 @@ private fun parseBlocks(raw: String): List<MdBlock> {
 
     fun flushPara() {
         val text = paraBuf.toString().trim()
-        if (text.isNotEmpty()) out.add(MdBlock.Paragraph(text))
+        if (text.isNotEmpty()) out.add(MdBlock.Paragraph(renderInline(text)))
         paraBuf.setLength(0)
     }
 
@@ -463,7 +432,6 @@ private fun parseBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // Horizontal divider
         if (DIVIDER_REGEX.matches(trimmed) && !trimmed.contains("|")) {
             flushPara()
             out.add(MdBlock.Divider)
@@ -471,26 +439,24 @@ private fun parseBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // Heading (# ... ######)
         val hMatch = HEADING_REGEX.matchEntire(trimmed)
         if (hMatch != null) {
             flushPara()
-            out.add(MdBlock.Heading(hMatch.groupValues[1].length, hMatch.groupValues[2].trim()))
+            out.add(MdBlock.Heading(hMatch.groupValues[1].length, renderInline(hMatch.groupValues[2].trim())))
             i++
             continue
         }
 
-        // Markdown Table (header line with | followed by separator line ---|---)
         if (trimmed.contains('|') && i + 1 < lines.size && TABLE_SEP_REGEX.matches(lines[i + 1].trim())) {
             flushPara()
-            val headers = splitTableRow(trimmed)
+            val headers = splitTableRow(trimmed).map { renderInline(it) }
             val alignments = parseTableAlignments(lines[i + 1].trim())
-            val rows = ArrayList<List<String>>()
+            val rows = ArrayList<List<AnnotatedString>>()
             i += 2
             while (i < lines.size && lines[i].trim().contains('|') && lines[i].trim().isNotEmpty()) {
                 val rowTrimmed = lines[i].trim()
                 if (!TABLE_SEP_REGEX.matches(rowTrimmed)) {
-                    rows.add(splitTableRow(rowTrimmed))
+                    rows.add(splitTableRow(rowTrimmed).map { renderInline(it) })
                 }
                 i++
             }
@@ -498,7 +464,6 @@ private fun parseBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // Blockquote (> ...)
         if (trimmed.startsWith(">")) {
             flushPara()
             val quoteLines = ArrayList<String>()
@@ -506,33 +471,30 @@ private fun parseBlocks(raw: String): List<MdBlock> {
                 quoteLines.add(lines[i].trim().removePrefix(">").trim())
                 i++
             }
-            out.add(MdBlock.Quote(quoteLines.joinToString("\n")))
+            out.add(MdBlock.Quote(renderInline(quoteLines.joinToString("\n"))))
             continue
         }
 
-        // Bullet list item
         val bMatch = BULLET_REGEX.matchEntire(line)
         if (bMatch != null) {
             flushPara()
             val spaces = bMatch.groupValues[1].replace("\t", "  ").length
             val level = (spaces / 2).coerceIn(0, 3)
-            out.add(MdBlock.BulletItem(level, bMatch.groupValues[2].trim()))
+            out.add(MdBlock.BulletItem(level, renderInline(bMatch.groupValues[2].trim())))
             i++
             continue
         }
 
-        // Ordered list item
         val oMatch = ORDERED_REGEX.matchEntire(line)
         if (oMatch != null) {
             flushPara()
             val spaces = oMatch.groupValues[1].replace("\t", "  ").length
             val level = (spaces / 2).coerceIn(0, 3)
-            out.add(MdBlock.OrderedItem(level, oMatch.groupValues[2], oMatch.groupValues[3].trim()))
+            out.add(MdBlock.OrderedItem(level, oMatch.groupValues[2], renderInline(oMatch.groupValues[3].trim())))
             i++
             continue
         }
 
-        // Normal paragraph line
         if (paraBuf.isNotEmpty()) paraBuf.append("\n")
         paraBuf.append(trimmed)
         i++
@@ -542,10 +504,6 @@ private fun parseBlocks(raw: String): List<MdBlock> {
     return out
 }
 
-/**
- * Splits a Markdown table row while respecting inline backtick spans (`a | b`) and escaped pipes (\|),
- * and converts HTML <br> tags into clean line breaks.
- */
 private fun splitTableRow(line: String): List<String> {
     var s = line.trim()
     if (s.startsWith("|")) s = s.substring(1)
@@ -659,14 +617,14 @@ private fun formatMathExpr(expr: String): String {
 }
 
 private val INLINE_TOKEN_REGEX = Regex(
-    "(`[^`\\n]+`)" +                                      // 1: inline code
-        "|(\\[([^\\]\\n]+)]\\((https?://[^\\s)]+)\\))" +   // 2: [label](url), 3: label, 4: url
-        "|(\\*\\*\\*(.+?)\\*\\*\\*)" +                     // 5: ***bold italic***, 6: inner
-        "|(\\*\\*(.+?)\\*\\*)" +                           // 7: **bold**, 8: inner
-        "|(__(.+?)__)" +                                   // 9: __bold__, 10: inner
-        "|(~~(.+?)~~)" +                                   // 11: ~~strike~~, 12: inner
-        "|(?<![\\w*])\\*([^\\s*](?:[^*]*?[^\\s*])?)\\*(?!\\*)" + // 13: *italic*
-        "|(?<![\\w_])_([^\\s_](?:[^_]*?[^\\s_])?)_(?!\\w)"       // 14: _italic_
+    "(`[^`\\n]+`)" +
+        "|(\\[([^\\]\\n]+)]\\((https?://[^\\s)]+)\\))" +
+        "|(\\*\\*\\*(.+?)\\*\\*\\*)" +
+        "|(\\*\\*(.+?)\\*\\*)" +
+        "|(__(.+?)__)" +
+        "|(~~(.+?)~~)" +
+        "|(?<![\\w*])\\*([^\\s*](?:[^*]*?[^\\s*])?)\\*(?!\\*)" +
+        "|(?<![\\w_])_([^\\s_](?:[^_]*?[^\\s_])?)_(?!\\w)"
 )
 
 private fun renderInline(raw: String): AnnotatedString {
@@ -694,10 +652,10 @@ private fun AnnotatedString.Builder.appendInline(text: String, depth: Int) {
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
                         color = ZenColors.AccentMint,
-                        background = Color(0xFF191D26)
+                        background = ZenExtendedColors.SurfaceCodeBlock
                     )
                 )
-                append(" $code ")
+                append("\u00A0$code\u00A0")
                 pop()
             }
             m.groupValues[2].isNotEmpty() -> {
@@ -738,12 +696,12 @@ private fun AnnotatedString.Builder.appendInline(text: String, depth: Int) {
                 pop()
             }
             m.groupValues[13].isNotEmpty() -> {
-                pushStyle(SpanStyle(fontStyle = FontStyle.Italic, color = Color(0xFFE2E6F0)))
+                pushStyle(SpanStyle(fontStyle = FontStyle.Italic, color = ZenExtendedColors.TextReadingItalic))
                 appendInline(m.groupValues[13], depth + 1)
                 pop()
             }
             m.groupValues[14].isNotEmpty() -> {
-                pushStyle(SpanStyle(fontStyle = FontStyle.Italic, color = Color(0xFFE2E6F0)))
+                pushStyle(SpanStyle(fontStyle = FontStyle.Italic, color = ZenExtendedColors.TextReadingItalic))
                 appendInline(m.groupValues[14], depth + 1)
                 pop()
             }

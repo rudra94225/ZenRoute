@@ -1,6 +1,12 @@
 package com.zenroute.router.ui.components
 
 import android.widget.Toast
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +42,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,6 +54,7 @@ import com.zenroute.router.core.FavoriteToggleResult
 import com.zenroute.router.core.ProviderSpec
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
+import com.zenroute.router.ui.theme.ZenExtendedColors
 import com.zenroute.router.ui.theme.ZenIcons
 import com.zenroute.router.ui.theme.ZenType
 import com.zenroute.router.ui.theme.tactilePress
@@ -72,6 +81,10 @@ fun ModelPickerDialog(
     val settings by app.appPrefs.settings.collectAsState()
     val syncingIds by app.providerRegistry.syncingIds.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val listMaxHeight = remember(screenHeightDp) {
+        (screenHeightDp * 0.46f).dp.coerceIn(240.dp, 460.dp)
+    }
 
     val isSyncing = provider.id in syncingIds
     val accent = Color(provider.accentHex)
@@ -132,15 +145,40 @@ fun ModelPickerDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(provider.name, style = ZenType.SectionTitle)
-                    Text(
-                        text = "${allModels.size} models • ★ $favCount/${AppPrefs.MAX_FAVORITES_PER_PROVIDER} • $blockedCount blocked",
-                        style = ZenType.MicroLabel.copy(color = accent)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "${allModels.size} models",
+                            style = ZenType.MicroLabel.copy(color = accent)
+                        )
+                        Text("•", style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary))
+                        Icon(
+                            imageVector = ZenIcons.StarFilled,
+                            contentDescription = null,
+                            tint = ZenExtendedColors.FavoriteGold,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = "$favCount/${AppPrefs.MAX_FAVORITES_PER_PROVIDER}",
+                            style = ZenType.MicroLabel.copy(color = ZenExtendedColors.FavoriteGold)
+                        )
+                        if (blockedCount > 0) {
+                            Text("•", style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary))
+                            Text(
+                                text = "$blockedCount blocked",
+                                style = ZenType.MicroLabel.copy(color = ZenColors.AccentCoral)
+                            )
+                        }
+                    }
                 }
+
                 Box(
                     modifier = Modifier
+                        .heightIn(min = 42.dp)
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(ZenColors.AccentMintContainer)
                         .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.4f), RoundedCornerShape(ConcentricTokens.ChipRadius))
@@ -155,18 +193,14 @@ fun ModelPickerDialog(
                                 )
                             }
                         }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = ZenIcons.Refresh,
-                            contentDescription = "Sync Live Models",
-                            tint = ZenColors.AccentMint,
-                            modifier = Modifier.size(14.dp)
-                        )
+                        SyncRefreshIcon(isSyncing = isSyncing)
                         Text(
                             text = if (isSyncing) "Syncing..." else "Sync Live",
                             style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
@@ -205,7 +239,7 @@ fun ModelPickerDialog(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Filter Pills
+            // Filter Pills (ergonomic 40dp+ height)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -219,6 +253,7 @@ fun ModelPickerDialog(
                     }
                     Box(
                         modifier = Modifier
+                            .heightIn(min = 40.dp)
                             .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                             .background(if (active) ZenColors.AccentMintContainer else ZenColors.SurfaceCardHigh)
                             .border(
@@ -227,7 +262,8 @@ fun ModelPickerDialog(
                                 RoundedCornerShape(ConcentricTokens.ChipRadius)
                             )
                             .tactilePress { filter = tab }
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = countLabel,
@@ -239,10 +275,32 @@ fun ModelPickerDialog(
                 }
             }
 
-            Text(
-                text = "Tap ★ to favorite (max 2/provider). Tap ⊘ to exclude a model from manual use & failover.",
-                style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary)
-            )
+            // Vector-icon legend (no raw unicode glyphs)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = ZenIcons.StarFilled,
+                    contentDescription = null,
+                    tint = ZenExtendedColors.FavoriteGold,
+                    modifier = Modifier.size(12.dp)
+                )
+                Text(
+                    text = "Favorite (max 2)  •",
+                    style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary)
+                )
+                Icon(
+                    imageVector = ZenIcons.Block,
+                    contentDescription = null,
+                    tint = ZenColors.AccentCoral,
+                    modifier = Modifier.size(12.dp)
+                )
+                Text(
+                    text = "Exclude from failover",
+                    style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary)
+                )
+            }
 
             if (filtered.isEmpty()) {
                 Box(
@@ -256,7 +314,7 @@ fun ModelPickerDialog(
                 ) {
                     Text(
                         text = when (filter) {
-                            ModelFilter.STARRED -> "No starred models yet. Tap ★ next to your favorites."
+                            ModelFilter.STARRED -> "No starred models yet. Tap the star next to your favorites."
                             ModelFilter.BLOCKED -> "No blocked models on ${provider.name}."
                             ModelFilter.ALL -> "No matching models. Tap Sync Live to refresh."
                         },
@@ -267,7 +325,7 @@ fun ModelPickerDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 380.dp),
+                        .heightIn(max = listMaxHeight),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(filtered, key = { it }) { modelId ->
@@ -285,7 +343,6 @@ fun ModelPickerDialog(
                                 .background(
                                     when {
                                         isBlocked -> ZenColors.AccentCoralContainer
-                                        isBusy -> ZenColors.AccentAmberContainer
                                         isSelected -> ZenColors.AccentMintContainer
                                         else -> ZenColors.SurfaceLowest
                                     }
@@ -294,13 +351,13 @@ fun ModelPickerDialog(
                                     width = 1.dp,
                                     color = when {
                                         isBlocked -> ZenColors.AccentCoral.copy(alpha = 0.35f)
-                                        isBusy -> ZenColors.AccentAmber.copy(alpha = 0.55f)
                                         isSelected -> ZenColors.AccentMint.copy(alpha = 0.55f)
+                                        isBusy -> ZenColors.AccentAmber.copy(alpha = 0.45f)
                                         else -> ZenColors.HairlineMid
                                     },
                                     shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius)
                                 )
-                                .tactilePress(enabled = !isBlocked && !isBusy, confirmHaptic = true) {
+                                .tactilePress(enabled = !isBlocked, confirmHaptic = true) {
                                     onSelectModel(modelId)
                                     onDismiss()
                                 }
@@ -327,15 +384,15 @@ fun ModelPickerDialog(
                                         text = "BLOCKED — skipped in failover",
                                         style = ZenType.MicroLabel.copy(color = ZenColors.AccentCoral)
                                     )
-                                } else if (isBusy) {
-                                    Text(
-                                        text = "RUNNING IN ANOTHER CHAT — pick another model",
-                                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
-                                    )
                                 } else if (isSelected) {
                                     Text(
-                                        text = "ACTIVE MODEL",
+                                        text = if (isBusy) "ACTIVE • ALSO STREAMING IN ANOTHER CHAT" else "ACTIVE MODEL",
                                         style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
+                                    )
+                                } else if (isBusy) {
+                                    Text(
+                                        text = "ACTIVE IN ANOTHER CHAT",
+                                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
                                     )
                                 }
                             }
@@ -343,10 +400,10 @@ fun ModelPickerDialog(
                             if (!isBlocked) {
                                 Box(
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(44.dp)
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(
-                                            if (isFav) ZenColors.AccentAmberContainer else ZenColors.SurfaceCardHigh
+                                            if (isFav) ZenExtendedColors.FavoriteGoldContainer else ZenColors.SurfaceCardHigh
                                         )
                                         .tactilePress {
                                             when (app.appPrefs.toggleFavorite(provider.id, modelId)) {
@@ -364,15 +421,15 @@ fun ModelPickerDialog(
                                     Icon(
                                         imageVector = if (isFav) ZenIcons.StarFilled else ZenIcons.StarOutline,
                                         contentDescription = "Favorite Model",
-                                        tint = if (isFav) ZenColors.AccentAmber else ZenColors.TextTertiary,
-                                        modifier = Modifier.size(18.dp)
+                                        tint = if (isFav) ZenExtendedColors.FavoriteGold else ZenColors.TextTertiary,
+                                        modifier = Modifier.size(19.dp)
                                     )
                                 }
                             }
 
                             Box(
                                 modifier = Modifier
-                                    .size(38.dp)
+                                    .size(44.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(
                                         if (isBlocked) ZenColors.AccentCoral.copy(alpha = 0.25f) else ZenColors.SurfaceCardHigh
@@ -391,7 +448,7 @@ fun ModelPickerDialog(
                                     imageVector = ZenIcons.Block,
                                     contentDescription = if (isBlocked) "Unblock Model" else "Block Model",
                                     tint = if (isBlocked) ZenColors.AccentCoral else ZenColors.TextTertiary,
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -401,5 +458,36 @@ fun ModelPickerDialog(
 
             Spacer(modifier = Modifier.height(2.dp))
         }
+    }
+}
+
+@Composable
+private fun SyncRefreshIcon(isSyncing: Boolean) {
+    if (isSyncing) {
+        val infinite = rememberInfiniteTransition(label = "modelSyncSpin")
+        val angle by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "syncAngle"
+        )
+        Icon(
+            imageVector = ZenIcons.Refresh,
+            contentDescription = "Syncing Models",
+            tint = ZenColors.AccentMint,
+            modifier = Modifier
+                .size(15.dp)
+                .graphicsLayer { rotationZ = angle }
+        )
+    } else {
+        Icon(
+            imageVector = ZenIcons.Refresh,
+            contentDescription = "Sync Live Models",
+            tint = ZenColors.AccentMint,
+            modifier = Modifier.size(15.dp)
+        )
     }
 }
