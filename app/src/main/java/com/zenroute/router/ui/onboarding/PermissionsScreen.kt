@@ -1,7 +1,9 @@
 package com.zenroute.router.ui.onboarding
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -10,8 +12,15 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +36,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -43,7 +53,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -51,11 +63,18 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zenroute.router.ui.components.ExpressiveSurface
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
+import com.zenroute.router.ui.theme.ZenHaptics
 import com.zenroute.router.ui.theme.ZenIcons
 import com.zenroute.router.ui.theme.ZenMotion
 import com.zenroute.router.ui.theme.ZenType
 import com.zenroute.router.ui.theme.staggeredEntrance
 import com.zenroute.router.ui.theme.tactilePress
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 private fun hasNotificationPermission(context: Context): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -73,38 +92,97 @@ private fun isIgnoringBatteryOpt(context: Context): Boolean {
     return pm.isIgnoringBatteryOptimizations(context.packageName)
 }
 
+private fun canInstallPackages(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        context.packageManager.canRequestPackageInstalls()
+    } else {
+        true
+    }
+}
+
+private enum class PermState {
+    PENDING,
+    GRANTED,
+    DECLINED
+}
+
 @Composable
 fun PermissionsScreen(
     onContinue: () -> Unit
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var notifGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
-    var batteryGranted by remember { mutableStateOf(isIgnoringBatteryOpt(context)) }
+    val needsNotifCard = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val needsInstallCard = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+
+    var notifState by remember {
+        mutableStateOf(if (hasNotificationPermission(context)) PermState.GRANTED else PermState.PENDING)
+    }
+    var notifPermanentlyDenied by remember { mutableStateOf(false) }
+
+    var batteryState by remember {
+        mutableStateOf(if (isIgnoringBatteryOpt(context)) PermState.GRANTED else PermState.PENDING)
+    }
+    var batteryRequestedOnce by remember { mutableStateOf(false) }
+
+    var installState by remember {
+        mutableStateOf(if (canInstallPackages(context)) PermState.GRANTED else PermState.PENDING)
+    }
+    var installRequestedOnce by remember { mutableStateOf(false) }
 
     val notifLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        notifGranted = granted || hasNotificationPermission(context)
+        if (granted || hasNotificationPermission(context)) {
+            notifState = PermState.GRANTED
+            notifPermanentlyDenied = false
+            ZenHaptics.confirm(view)
+        } else {
+            notifState = PermState.DECLINED
+            val activity = context.findActivity()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && activity != null) {
+                notifPermanentlyDenied = !ActivityCompat.shouldShowRequestPermissionRationale(
+                    activity,
+                    Manifest.permission.POST_NOTIFICATIONS
+                )
+            }
+            ZenHaptics.reject(view)
+        }
     }
 
-    // Auto-refresh live badges the moment user returns from Android Settings
+    // Auto-refresh live badges when returning from system Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                notifGranted = hasNotificationPermission(context)
-                batteryGranted = isIgnoringBatteryOpt(context)
+                if (hasNotificationPermission(context)) {
+                    if (notifState != PermState.GRANTED) ZenHaptics.confirm(view)
+                    notifState = PermState.GRANTED
+                    notifPermanentlyDenied = false
+                }
+                if (isIgnoringBatteryOpt(context)) {
+                    if (batteryState != PermState.GRANTED) ZenHaptics.confirm(view)
+                    batteryState = PermState.GRANTED
+                } else if (batteryRequestedOnce && batteryState != PermState.GRANTED) {
+                    batteryState = PermState.DECLINED
+                }
+                if (canInstallPackages(context)) {
+                    if (installState != PermState.GRANTED) ZenHaptics.confirm(view)
+                    installState = PermState.GRANTED
+                } else if (installRequestedOnce && installState != PermState.GRANTED) {
+                    installState = PermState.DECLINED
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val needsNotifCard = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    val totalCount = if (needsNotifCard) 2 else 1
-    val readyCount = (if (needsNotifCard && notifGranted) 1 else 0) + (if (batteryGranted) 1 else 0)
-    val allReady = readyCount == totalCount
+    val coreRequiredTotal = (if (needsNotifCard) 1 else 0) + 1
+    val coreGrantedCount = (if (needsNotifCard && notifState == PermState.GRANTED) 1 else 0) +
+        (if (batteryState == PermState.GRANTED) 1 else 0)
+    val allCoreReady = coreGrantedCount == coreRequiredTotal
 
     Column(
         modifier = Modifier
@@ -124,12 +202,12 @@ fun PermissionsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "QUICK SETUP • $readyCount OF $totalCount READY",
+                text = "PERMISSIONS • $coreGrantedCount OF $coreRequiredTotal CORE READY",
                 style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
             )
             Text(
                 text = "STEP 2 OF 3",
-                style = ZenType.MicroLabel
+                style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary)
             )
         }
 
@@ -137,37 +215,50 @@ fun PermissionsScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.staggeredEntrance(1)
         ) {
-            Text(text = "Keep ZenRoute Smooth", style = ZenType.DisplayHero)
+            Text(text = "Smooth Local Routing", style = ZenType.DisplayHero)
             Text(
-                text = "ZenRoute only asks for what the local server genuinely needs. Everything stays strictly on your phone.",
+                text = "Here is exactly what ZenRoute asks Android for—nothing hidden, and you can skip anything you prefer.",
                 style = ZenType.Body
             )
         }
 
         if (needsNotifCard) {
-            PermissionCard(
+            PermissionRowCard(
                 index = 2,
                 icon = ZenIcons.Bell,
-                title = "Live Router Controls",
-                description = "Shows the active AI provider, request count, and a one-tap Stop button in your shade.",
-                privacyNote = "Local status only • zero marketing alerts",
-                granted = notifGranted,
-                onEnable = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                title = "Live Router Status",
+                oneLiner = "Shows which AI is active and gives you a one-tap Stop button in your shade.",
+                optionalBadge = null,
+                state = notifState,
+                declinedHint = if (notifPermanentlyDenied)
+                    "Blocked in Android settings — tap Settings to turn it on anytime."
+                else
+                    "No worries — the router still works, you just won't see the status pill.",
+                actionLabel = if (notifPermanentlyDenied) "Settings" else "Allow",
+                onAction = {
+                    if (notifPermanentlyDenied) {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        }
+                        runCatching { context.startActivity(intent) }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
                 }
             )
         }
 
-        PermissionCard(
+        PermissionRowCard(
             index = 3,
             icon = ZenIcons.BatteryBolt,
             title = "Unrestricted Background Server",
-            description = "Stops Android from sleeping your local API server while your laptop or coding agent connects.",
-            privacyNote = "Only runs when you switch ZenRoute ON",
-            granted = batteryGranted,
-            onEnable = {
+            oneLiner = "Stops Android from pausing your local proxy while your laptop or apps connect.",
+            optionalBadge = null,
+            state = batteryState,
+            declinedHint = "Without this, Android may sleep the proxy when your screen turns off.",
+            actionLabel = if (batteryState == PermState.DECLINED) "Retry" else "Allow",
+            onAction = {
+                batteryRequestedOnce = true
                 val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                     data = Uri.parse("package:${context.packageName}")
                 }
@@ -179,113 +270,225 @@ fun PermissionsScreen(
             }
         )
 
+        if (needsInstallCard) {
+            PermissionRowCard(
+                index = 4,
+                icon = ZenIcons.InstallPackage,
+                title = "One-Tap In-App Updates",
+                oneLiner = "Lets ZenRoute install new GitHub releases directly inside the app.",
+                optionalBadge = "OPTIONAL",
+                state = installState,
+                declinedHint = "Totally optional — ZenRoute will ask again only if you download an update.",
+                actionLabel = if (installState == PermState.DECLINED) "Retry" else "Enable",
+                onAction = {
+                    installRequestedOnce = true
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        runCatching { context.startActivity(intent) }
+                    }
+                }
+            )
+        }
+
         Spacer(modifier = Modifier.weight(1f, fill = true))
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 4.dp))
-                .background(if (allReady) ZenColors.AccentMint else ZenColors.SurfaceCardHigh)
-                .border(
-                    width = 1.dp,
-                    color = if (allReady) ZenColors.AccentMint else ZenColors.HairlineTop,
-                    shape = RoundedCornerShape(ConcentricTokens.InnerCardRadius + 4.dp)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius + 4.dp))
+                    .background(if (allCoreReady) ZenColors.AccentMint else ZenColors.SurfaceCardHigh)
+                    .border(
+                        width = 1.dp,
+                        color = if (allCoreReady) ZenColors.AccentMint else ZenColors.HairlineTop,
+                        shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius + 4.dp)
+                    )
+                    .tactilePress(confirmHaptic = true, onClick = onContinue),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (allCoreReady) "Start Quick Tour" else "Continue to Quick Tour",
+                    style = ZenType.ButtonLabel.copy(
+                        color = if (allCoreReady) ZenColors.VoidBlack else ZenColors.TextPrimary
+                    )
                 )
-                .tactilePress(confirmHaptic = true, onClick = onContinue),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = if (allReady) "Continue" else "Continue Anyway",
-                style = ZenType.CardTitle.copy(
-                    color = if (allReady) ZenColors.VoidBlack else ZenColors.TextPrimary
+            }
+
+            if (!allCoreReady) {
+                Text(
+                    text = "You can adjust any skipped permission later in Android Settings.",
+                    style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary),
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
                 )
-            )
+            }
         }
     }
 }
 
 @Composable
-private fun PermissionCard(
+private fun PermissionRowCard(
     index: Int,
     icon: ImageVector,
     title: String,
-    description: String,
-    privacyNote: String,
-    granted: Boolean,
-    onEnable: () -> Unit
+    oneLiner: String,
+    optionalBadge: String?,
+    state: PermState,
+    declinedHint: String,
+    actionLabel: String,
+    onAction: () -> Unit
 ) {
+    val isGranted = state == PermState.GRANTED
+    val isDeclined = state == PermState.DECLINED
+
     val badgeBg by animateColorAsState(
-        targetValue = if (granted) ZenColors.AccentMintContainer else ZenColors.SurfaceCardHigh,
+        targetValue = when (state) {
+            PermState.GRANTED -> ZenColors.AccentMintContainer
+            PermState.DECLINED -> ZenColors.AccentAmberContainer
+            PermState.PENDING -> ZenColors.SurfaceElevated
+        },
         animationSpec = ZenMotion.expressiveSpring(),
-        label = "permBg"
+        label = "permBg_$index"
     )
-    val badgePop by animateFloatAsState(
-        targetValue = if (granted) 1.0f else 0.98f,
-        animationSpec = ZenMotion.snappySpring(),
-        label = "permPop"
+    val badgeBorder by animateColorAsState(
+        targetValue = when (state) {
+            PermState.GRANTED -> ZenColors.AccentMint.copy(alpha = 0.55f)
+            PermState.DECLINED -> ZenColors.AccentAmber.copy(alpha = 0.5f)
+            PermState.PENDING -> ZenColors.HairlineTop
+        },
+        animationSpec = ZenMotion.settleSpring(),
+        label = "permBorder_$index"
+    )
+    val popScale by animateFloatAsState(
+        targetValue = if (isGranted) 1.03f else 1f,
+        animationSpec = ZenMotion.spatialBounce(),
+        label = "permPop_$index"
     )
 
     ExpressiveSurface(
         modifier = Modifier
             .fillMaxWidth()
             .staggeredEntrance(index),
-        accentGlow = if (granted) ZenColors.AccentMint else null
+        accentGlow = when (state) {
+            PermState.GRANTED -> ZenColors.AccentMint
+            PermState.DECLINED -> ZenColors.AccentAmber
+            PermState.PENDING -> null
+        }
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
-                    .background(if (granted) ZenColors.AccentMintContainer else ZenColors.SurfaceCardHigh),
-                contentAlignment = Alignment.Center
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = title,
-                    tint = if (granted) ZenColors.AccentMint else ZenColors.TextPrimary,
-                    modifier = Modifier.size(21.dp)
-                )
-            }
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(text = title, style = ZenType.CardTitle)
-                Text(text = description, style = ZenType.Body)
-                Text(
-                    text = privacyNote,
-                    style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary)
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .graphicsLayer {
-                        scaleX = badgePop
-                        scaleY = badgePop
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp))
+                        .background(
+                            when (state) {
+                                PermState.GRANTED -> ZenColors.AccentMintContainer
+                                PermState.DECLINED -> ZenColors.AccentAmberContainer
+                                PermState.PENDING -> ZenColors.SurfaceCardHigh
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            if (isGranted) ZenColors.AccentMint.copy(alpha = 0.4f) else ZenColors.HairlineMid,
+                            RoundedCornerShape(ConcentricTokens.InnerCardRadius + 2.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AnimatedContent(
+                        targetState = isGranted,
+                        transitionSpec = {
+                            (scaleIn(ZenMotion.spatialBounce()) + fadeIn()) togetherWith
+                                (scaleOut() + fadeOut())
+                        },
+                        label = "permIcon_$index"
+                    ) { grantedNow ->
+                        Icon(
+                            imageVector = if (grantedNow) ZenIcons.Check else icon,
+                            contentDescription = title,
+                            tint = when {
+                                grantedNow -> ZenColors.AccentMint
+                                isDeclined -> ZenColors.AccentAmber
+                                else -> ZenColors.TextPrimary
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
-                    .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
-                    .background(badgeBg)
-                    .border(
-                        width = 1.dp,
-                        color = if (granted) ZenColors.AccentMint.copy(alpha = 0.45f) else ZenColors.HairlineTop,
-                        shape = RoundedCornerShape(ConcentricTokens.ChipRadius)
-                    )
-                    .tactilePress(enabled = !granted, confirmHaptic = true, onClick = onEnable)
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                contentAlignment = Alignment.Center
-            ) {
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(text = title, style = ZenType.CardTitle)
+                        if (optionalBadge != null) {
+                            Text(
+                                text = optionalBadge,
+                                style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(ZenColors.SurfaceElevated)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(text = oneLiner, style = ZenType.Body)
+                }
+
+                Box(
+                    modifier = Modifier
+                        .graphicsLayer {
+                            scaleX = popScale
+                            scaleY = popScale
+                        }
+                        .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .background(badgeBg)
+                        .border(1.dp, badgeBorder, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .tactilePress(enabled = !isGranted, confirmHaptic = true, onClick = onAction)
+                        .padding(horizontal = 13.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (isGranted) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(ZenColors.AccentMint)
+                            )
+                        }
+                        Text(
+                            text = if (isGranted) "Granted" else actionLabel,
+                            style = ZenType.MicroLabel.copy(
+                                color = when (state) {
+                                    PermState.GRANTED -> ZenColors.AccentMint
+                                    PermState.DECLINED -> ZenColors.AccentAmber
+                                    PermState.PENDING -> ZenColors.TextPrimary
+                                }
+                            )
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = isDeclined) {
                 Text(
-                    text = if (granted) "Granted ✓" else "Enable",
-                    style = ZenType.MicroLabel.copy(
-                        color = if (granted) ZenColors.AccentMint else ZenColors.TextPrimary
-                    )
+                    text = declinedHint,
+                    style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
                 )
             }
         }

@@ -13,10 +13,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.zenroute.router.core.AppPrefs
+import com.zenroute.router.ui.theme.ZenMotion
 
 /**
- * Enforces exact sequence:
- * 1. Email & Username Setup -> 2. Permissions Setup -> 3. Interactive App Tutorial -> Main App
+ * Enforces exact Phase 3 sequence:
+ * 1. Email & Username Setup
+ * 2. Calm Permissions Briefing & Live Grant Flow
+ * 3. Seamless transition straight into the real MainScaffold with the Interactive Spotlight Tour active.
  */
 @Composable
 fun OnboardingFlow(
@@ -29,8 +32,8 @@ fun OnboardingFlow(
     AnimatedContent(
         targetState = step,
         transitionSpec = {
-            (slideInHorizontally { it / 4 } + fadeIn()) togetherWith
-                (slideOutHorizontally { -it / 4 } + fadeOut())
+            (slideInHorizontally(ZenMotion.expressiveSpring()) { it / 3 } + fadeIn()) togetherWith
+                (slideOutHorizontally(ZenMotion.expressiveSpring()) { -it / 3 } + fadeOut())
         },
         label = "onboardingStep"
     ) { current ->
@@ -43,12 +46,9 @@ fun OnboardingFlow(
                     step = 1
                 }
             )
-            1 -> PermissionsScreen(
-                onContinue = { step = 2 }
-            )
-            else -> TutorialScreen(
-                onFinish = {
-                    appPrefs.setOnboardingDone(true)
+            else -> PermissionsScreen(
+                onContinue = {
+                    appPrefs.completePreTourOnboarding()
                     onCompleted()
                 }
             )
