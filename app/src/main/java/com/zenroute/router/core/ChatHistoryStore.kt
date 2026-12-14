@@ -12,6 +12,7 @@ data class SavedChatMessage(
     val id: Long,
     val role: String,
     val content: String,
+    val thinking: String = "",
     val meta: String = "",
     val attachmentSummary: String = ""
 )
@@ -26,10 +27,6 @@ data class ChatSession(
     val messages: List<SavedChatMessage>
 )
 
-/**
- * Local persistent multi-conversation store (like Gemini / Claude history).
- * Stores conversations in app-private JSON so users can reopen and continue any chat.
- */
 class ChatHistoryStore(context: Context) {
 
     private val storeFile = File(context.filesDir, "zenroute_chat_history_v1.json")
@@ -83,6 +80,7 @@ class ChatHistoryStore(context: Context) {
                                     id = m.optLong("id", System.nanoTime() + j),
                                     role = m.optString("role", "user"),
                                     content = m.optString("content", ""),
+                                    thinking = m.optString("thinking", ""),
                                     meta = m.optString("meta", ""),
                                     attachmentSummary = m.optString("attachmentSummary", "")
                                 )
@@ -115,6 +113,7 @@ class ChatHistoryStore(context: Context) {
                         put("id", m.id)
                         put("role", m.role)
                         put("content", m.content)
+                        put("thinking", m.thinking)
                         put("meta", m.meta)
                         put("attachmentSummary", m.attachmentSummary)
                     })

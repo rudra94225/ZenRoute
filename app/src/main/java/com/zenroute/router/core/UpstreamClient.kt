@@ -16,10 +16,66 @@ class UpstreamHttpException(
 
 data class UpstreamResponse(
     val text: String,
+    val thinking: String = "",
     val rawOpenAiJson: String,
     val headers: Map<String, List<String>>,
     val latencyMs: Long
 )
+
+data class SplitAnswer(
+    val answer: String,
+    val thinking: String
+)
+
+object ReasoningCleaner {
+    private val CLOSED_THINK_REGEX = Regex(
+        "<(think|thinking|thought|reasoning)>([\\s\\S]*?)</\\1>",
+        RegexOption.IGNORE_CASE
+    )
+    private val OPEN_THINK_REGEX = Regex(
+        "<(think|thinking|thought|reasoning)>([\\s\\S]*)$",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Separates inline <think>...</think> blocks (or unclosed <think> while streaming)
+     * from the visible answer so internal chain-of-thought never leaks into the chat reply.
+     */
+    fun split(rawContent: String, explicitThinking: String = ""): SplitAnswer {
+        val thinkBuf = StringBuilder()
+        if (explicitThinking.isNotBlank()) {
+            thinkBuf.append(explicitThinking.trim())
+        }
+
+        var cleaned = CLOSED_THINK_REGEX.replace(rawContent) { match ->
+            val inner = match.groupValues[2].trim()
+            if (inner.isNotEmpty()) {
+                if (thinkBuf.isNotEmpty()) thinkBuf.append("\n\n")
+                thinkBuf.append(inner)
+            }
+            ""
+        }
+
+        // Handle an unclosed <think> tag during live streaming
+        val openMatch = OPEN_THINK_REGEX.find(cleaned)
+        if (openMatch != null) {
+            val inner = openMatch.groupValues[2].trim()
+            if (inner.isNotEmpty()) {
+                if (thinkBuf.isNotEmpty()) thinkBuf.append("\n\n")
+                thinkBuf.append(inner)
+            }
+            cleaned = cleaned.substring(0, openMatch.range.first)
+        }
+
+        // Remove any stray closing </think> tag if a model omitted the opening tag
+        cleaned = cleaned.replace(Regex("</(think|thinking|thought|reasoning)>", RegexOption.IGNORE_CASE), "")
+
+        return SplitAnswer(
+            answer = cleaned.trimStart('\n', '\r', ' '),
+            thinking = thinkBuf.toString().trim()
+        )
+    }
+}
 
 object UpstreamClient {
 
@@ -31,7 +87,6 @@ object UpstreamClient {
         "orpheus", "playai"
     )
 
-    // Regional or niche models deprioritized so failover NEVER picks them first automatically
     private val DEPRIORITIZED_MODELS = listOf(
         "allam", "arab", "jais", "silma", "aya-expanse", "compound"
     )
@@ -218,15 +273,18 @@ object UpstreamClient {
         temperature: Double?,
         maxTokens: Int?,
         onStreamDelta: ((String) -> Unit)? = null,
+        onThinkingDelta: ((String) -> Unit)? = null,
         onConnectionOpen: ((HttpURLConnection?) -> Unit)? = null
     ): UpstreamResponse {
         return when (spec.protocol) {
             ProviderProtocol.OPENAI_COMPATIBLE,
             ProviderProtocol.CLOUDFLARE_WORKERS -> executeOpenAiCompatible(
-                spec, apiKey, accountId, model, messages, temperature, maxTokens, onStreamDelta, onConnectionOpen
+                spec, apiKey, accountId, model, messages, temperature, maxTokens,
+                onStreamDelta, onThinkingDelta, onConnectionOpen
             )
             ProviderProtocol.GEMINI_NATIVE -> executeGeminiNative(
-                spec, apiKey, model, messages, temperature, maxTokens, onStreamDelta, onConnectionOpen
+                spec, apiKey, model, messages, temperature, maxTokens,
+                onStreamDelta, onThinkingDelta, onConnectionOpen
             )
         }
     }
@@ -240,6 +298,7 @@ object UpstreamClient {
         temperature: Double?,
         maxTokens: Int?,
         onStreamDelta: ((String) -> Unit)?,
+        onThinkingDelta: ((String) -> Unit)?,
         onConnectionOpen: ((HttpURLConnection?) -> Unit)?
     ): UpstreamResponse {
         val stream = onStreamDelta != null
@@ -310,7 +369,8 @@ object UpstreamClient {
             }
 
             if (stream) {
-                val full = StringBuilder()
+                val contentFull = StringBuilder()
+                val thinkFull = StringBuilder()
                 BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                     var line: String?
                     while (reader.readLine().also { line = it } != null) {
@@ -318,28 +378,35 @@ object UpstreamClient {
                         if (!trimmed.startsWith("data:")) continue
                         val payload = trimmed.removePrefix("data:").trim()
                         if (payload == "[DONE]" || payload.isEmpty()) break
-                        val delta = extractOpenAiDelta(payload)
-                        if (!delta.isNullOrEmpty()) {
-                            full.append(delta)
-                            onStreamDelta?.invoke(delta)
+                        val (contentDelta, thinkDelta) = extractOpenAiStreamParts(payload)
+                        if (!thinkDelta.isNullOrEmpty()) {
+                            thinkFull.append(thinkDelta)
+                            onThinkingDelta?.invoke(thinkDelta)
+                        }
+                        if (!contentDelta.isNullOrEmpty()) {
+                            contentFull.append(contentDelta)
+                            onStreamDelta?.invoke(contentDelta)
                         }
                     }
                 }
                 val latency = System.currentTimeMillis() - startMs
-                val text = full.toString()
+                val split = ReasoningCleaner.split(contentFull.toString(), thinkFull.toString())
                 return UpstreamResponse(
-                    text = text,
-                    rawOpenAiJson = buildOpenAiCompletionJson(model, text, spec.id),
+                    text = split.answer,
+                    thinking = split.thinking,
+                    rawOpenAiJson = buildOpenAiCompletionJson(model, split.answer, spec.id),
                     headers = headers,
                     latencyMs = latency
                 )
             } else {
                 val responseText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val latency = System.currentTimeMillis() - startMs
-                val content = extractOpenAiFullContent(responseText)
+                val (rawContent, rawThink) = extractOpenAiFullParts(responseText)
+                val split = ReasoningCleaner.split(rawContent, rawThink)
                 return UpstreamResponse(
-                    text = content,
-                    rawOpenAiJson = responseText,
+                    text = split.answer,
+                    thinking = split.thinking,
+                    rawOpenAiJson = buildOpenAiCompletionJson(model, split.answer, spec.id),
                     headers = headers,
                     latencyMs = latency
                 )
@@ -358,6 +425,7 @@ object UpstreamClient {
         temperature: Double?,
         maxTokens: Int?,
         onStreamDelta: ((String) -> Unit)?,
+        onThinkingDelta: ((String) -> Unit)?,
         onConnectionOpen: ((HttpURLConnection?) -> Unit)?
     ): UpstreamResponse {
         val stream = onStreamDelta != null
@@ -428,7 +496,8 @@ object UpstreamClient {
             }
 
             if (stream) {
-                val full = StringBuilder()
+                val contentFull = StringBuilder()
+                val thinkFull = StringBuilder()
                 BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                     var line: String?
                     while (reader.readLine().also { line = it } != null) {
@@ -436,28 +505,35 @@ object UpstreamClient {
                         if (!trimmed.startsWith("data:")) continue
                         val payload = trimmed.removePrefix("data:").trim()
                         if (payload.isEmpty()) continue
-                        val delta = extractGeminiText(payload)
-                        if (delta.isNotEmpty()) {
-                            full.append(delta)
-                            onStreamDelta?.invoke(delta)
+                        val (ansDelta, thoughtDelta) = extractGeminiParts(payload)
+                        if (thoughtDelta.isNotEmpty()) {
+                            thinkFull.append(thoughtDelta)
+                            onThinkingDelta?.invoke(thoughtDelta)
+                        }
+                        if (ansDelta.isNotEmpty()) {
+                            contentFull.append(ansDelta)
+                            onStreamDelta?.invoke(ansDelta)
                         }
                     }
                 }
                 val latency = System.currentTimeMillis() - startMs
-                val text = full.toString()
+                val split = ReasoningCleaner.split(contentFull.toString(), thinkFull.toString())
                 return UpstreamResponse(
-                    text = text,
-                    rawOpenAiJson = buildOpenAiCompletionJson(model, text, spec.id),
+                    text = split.answer,
+                    thinking = split.thinking,
+                    rawOpenAiJson = buildOpenAiCompletionJson(model, split.answer, spec.id),
                     headers = headers,
                     latencyMs = latency
                 )
             } else {
                 val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val latency = System.currentTimeMillis() - startMs
-                val text = extractGeminiText(raw)
+                val (ans, thought) = extractGeminiParts(raw)
+                val split = ReasoningCleaner.split(ans, thought)
                 return UpstreamResponse(
-                    text = text,
-                    rawOpenAiJson = buildOpenAiCompletionJson(model, text, spec.id),
+                    text = split.answer,
+                    thinking = split.thinking,
+                    rawOpenAiJson = buildOpenAiCompletionJson(model, split.answer, spec.id),
                     headers = headers,
                     latencyMs = latency
                 )
@@ -468,48 +544,70 @@ object UpstreamClient {
         }
     }
 
-    private fun extractOpenAiDelta(jsonStr: String): String? {
+    /**
+     * Strictly separates visible `delta.content` from internal `delta.reasoning_content` / `delta.reasoning`.
+     */
+    private fun extractOpenAiStreamParts(jsonStr: String): Pair<String?, String?> {
         return try {
             val obj = JSONObject(jsonStr)
-            val choices = obj.optJSONArray("choices") ?: return null
-            if (choices.length() == 0) return null
-            val delta = choices.getJSONObject(0).optJSONObject("delta") ?: return null
-            val content = if (delta.isNull("content")) "" else delta.optString("content", "")
-            if (content.isNotEmpty()) content
-            else if (!delta.isNull("reasoning_content")) delta.optString("reasoning_content", "")
-            else null
-        } catch (_: Exception) {
-            null
-        }
-    }
+            val choices = obj.optJSONArray("choices") ?: return null to null
+            if (choices.length() == 0) return null to null
+            val delta = choices.getJSONObject(0).optJSONObject("delta") ?: return null to null
 
-    private fun extractOpenAiFullContent(jsonStr: String): String {
-        return try {
-            val obj = JSONObject(jsonStr)
-            val choices = obj.optJSONArray("choices") ?: return ""
-            if (choices.length() == 0) return ""
-            val msg = choices.getJSONObject(0).optJSONObject("message") ?: return ""
-            val content = msg.optString("content", "")
-            if (content.isNotBlank()) content else msg.optString("reasoning_content", "")
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun extractGeminiText(jsonStr: String): String {
-        return try {
-            val obj = JSONObject(jsonStr)
-            val candidates = obj.optJSONArray("candidates") ?: return ""
-            if (candidates.length() == 0) return ""
-            val content = candidates.getJSONObject(0).optJSONObject("content") ?: return ""
-            val parts = content.optJSONArray("parts") ?: return ""
-            val sb = StringBuilder()
-            for (i in 0 until parts.length()) {
-                sb.append(parts.getJSONObject(i).optString("text", ""))
+            val content = if (delta.isNull("content")) null else delta.optString("content", "").takeIf { it.isNotEmpty() }
+            val reasoning = when {
+                !delta.isNull("reasoning_content") -> delta.optString("reasoning_content", "").takeIf { it.isNotEmpty() }
+                !delta.isNull("reasoning") -> delta.optString("reasoning", "").takeIf { it.isNotEmpty() }
+                else -> null
             }
-            sb.toString()
+            content to reasoning
         } catch (_: Exception) {
-            ""
+            null to null
+        }
+    }
+
+    private fun extractOpenAiFullParts(jsonStr: String): Pair<String, String> {
+        return try {
+            val obj = JSONObject(jsonStr)
+            val choices = obj.optJSONArray("choices") ?: return "" to ""
+            if (choices.length() == 0) return "" to ""
+            val msg = choices.getJSONObject(0).optJSONObject("message") ?: return "" to ""
+            val content = if (msg.isNull("content")) "" else msg.optString("content", "")
+            val reasoning = when {
+                !msg.isNull("reasoning_content") -> msg.optString("reasoning_content", "")
+                !msg.isNull("reasoning") -> msg.optString("reasoning", "")
+                else -> ""
+            }
+            content to reasoning
+        } catch (_: Exception) {
+            "" to ""
+        }
+    }
+
+    /**
+     * Gemini 2.5 thinking models tag thought parts with `"thought": true`. Keep them strictly out of the answer.
+     */
+    private fun extractGeminiParts(jsonStr: String): Pair<String, String> {
+        return try {
+            val obj = JSONObject(jsonStr)
+            val candidates = obj.optJSONArray("candidates") ?: return "" to ""
+            if (candidates.length() == 0) return "" to ""
+            val content = candidates.getJSONObject(0).optJSONObject("content") ?: return "" to ""
+            val parts = content.optJSONArray("parts") ?: return "" to ""
+            val ans = StringBuilder()
+            val thoughts = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val p = parts.getJSONObject(i)
+                val txt = p.optString("text", "")
+                if (p.optBoolean("thought", false)) {
+                    thoughts.append(txt)
+                } else {
+                    ans.append(txt)
+                }
+            }
+            ans.toString() to thoughts.toString()
+        } catch (_: Exception) {
+            "" to ""
         }
     }
 

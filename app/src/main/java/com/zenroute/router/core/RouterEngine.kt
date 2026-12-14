@@ -50,6 +50,7 @@ class RouterEngine(
         temperature: Double? = null,
         maxTokens: Int? = null,
         onStreamDelta: ((String) -> Unit)? = null,
+        onThinkingDelta: ((String) -> Unit)? = null,
         onConnectionOpen: ((HttpURLConnection?) -> Unit)? = null
     ): RouteResult = withContext(Dispatchers.IO) {
         val settings = appPrefs.settings.value
@@ -104,6 +105,7 @@ class RouterEngine(
                             streamedAnyToken = true
                             onStreamDelta(delta)
                         } else null,
+                        onThinkingDelta = onThinkingDelta,
                         onConnectionOpen = onConnectionOpen
                     )
 
@@ -123,6 +125,7 @@ class RouterEngine(
 
                     return@withContext RouteResult(
                         content = response.text,
+                        thinking = response.thinking,
                         providerId = spec.id,
                         providerName = spec.name,
                         modelUsed = modelToTry,
@@ -138,7 +141,6 @@ class RouterEngine(
                         val syncRes = registry.syncModelsForProvider(spec.id)
                         cooldowns.refresh()
                         val liveModels = syncRes.getOrNull().orEmpty()
-                        // Strictly skip blocked models during 404 self-healing
                         val replacement = liveModels.firstOrNull {
                             it != modelToTry && !appPrefs.isModelBlocked(spec.id, it)
                         }
@@ -202,7 +204,6 @@ class RouterEngine(
             }
         }
 
-        // 1. Parse explicit "providerId/modelId" from external clients
         val slashIdx = requestedModel.indexOf('/')
         if (preferredProviderId == null && slashIdx > 0) {
             val prefix = requestedModel.substring(0, slashIdx)
@@ -213,7 +214,6 @@ class RouterEngine(
             }
         }
 
-        // 2. Explicit preferredProviderId + requestedModel
         if (preferredProviderId != null) {
             addCandidate(byId[preferredProviderId], requestedModel)
         } else if (requestedModel.isNotBlank() && requestedModel != "auto" && result.isEmpty()) {
@@ -230,7 +230,6 @@ class RouterEngine(
             }
         }
 
-        // 3. Active Control Center selection
         if (result.isEmpty()) {
             val activeSpec = byId[settings.selectedProviderId] ?: connected.first()
             val activeModel = if (activeSpec.id == settings.selectedProviderId) settings.selectedModelId else ""
@@ -241,7 +240,6 @@ class RouterEngine(
             return result
         }
 
-        // 4. User Favorites as priority failover (never blocked)
         val favHealthy = settings.favorites.filter {
             byId.containsKey(it.providerId) &&
                 !appPrefs.isModelBlocked(it.providerId, it.modelId) &&
@@ -256,7 +254,6 @@ class RouterEngine(
             addCandidate(byId[fav.providerId], fav.modelId)
         }
 
-        // 5. Remaining connected providers (picking ONLY first unblocked model; skipping providers where all models are blocked)
         val restHealthy = connected.filterNot { cooldowns.isCoolingDown(it.id) }
         val restCooling = connected.filter { cooldowns.isCoolingDown(it.id) }
         (restHealthy + restCooling).forEach { spec ->

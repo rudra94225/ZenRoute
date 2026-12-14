@@ -68,6 +68,7 @@ data class ChatMessage(
 
 data class RouteResult(
     val content: String,
+    val thinking: String = "",
     val providerId: String,
     val providerName: String,
     val modelUsed: String,
