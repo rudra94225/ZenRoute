@@ -27,16 +27,19 @@ object UpstreamClient {
         "whisper", "tts", "audio", "speech", "embed", "embedding",
         "moderation", "dall-e", "flux", "stable-diffusion", "sdxl",
         "rerank", "bge-", "e5-", "guard", "transcribe", "imagen",
-        "veo-", "lyria", "aqa", "text-bison", "chat-bison", "learnlm"
+        "veo-", "lyria", "aqa", "text-bison", "chat-bison", "learnlm",
+        "orpheus", "playai"
+    )
+
+    // Regional or niche models deprioritized so failover NEVER picks them first automatically
+    private val DEPRIORITIZED_MODELS = listOf(
+        "allam", "arab", "jais", "silma", "aya-expanse", "compound"
     )
 
     fun resolveBaseUrl(spec: ProviderSpec, accountId: String): String {
         return spec.baseUrl.replace("{account_id}", accountId.trim()).trimEnd('/')
     }
 
-    /**
-     * Queries the provider's live catalog so only models accessible with the user's API key show up.
-     */
     fun fetchAvailableModels(
         spec: ProviderSpec,
         apiKey: String,
@@ -46,6 +49,21 @@ object UpstreamClient {
             ProviderProtocol.GEMINI_NATIVE -> fetchGeminiModels(spec, apiKey)
             ProviderProtocol.CLOUDFLARE_WORKERS -> fetchCloudflareModels(apiKey, accountId)
             ProviderProtocol.OPENAI_COMPATIBLE -> fetchOpenAiCompatibleModels(spec, apiKey)
+        }
+    }
+
+    private fun modelRank(id: String): Int {
+        val low = id.lowercase()
+        if (low == "openrouter/free") return 0
+        if (DEPRIORITIZED_MODELS.any { low.contains(it) }) return 99
+        return when {
+            low.contains("llama-3.3") || low.contains("llama3.3") -> 1
+            low.contains("deepseek") -> 2
+            low.contains("llama-3.1") || low.contains("llama3.1") -> 3
+            low.contains("qwen") -> 4
+            low.contains("gemini") || low.contains("flash") -> 5
+            low.contains("gpt") || low.contains("mistral") || low.contains("glm") || low.contains("kimi") -> 6
+            else -> 10
         }
     }
 
@@ -75,7 +93,6 @@ object UpstreamClient {
             }
 
             if (raw.startsWith("[")) {
-                // Top-level array (e.g. GitHub Models catalog)
                 val arr = JSONArray(raw)
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
@@ -92,11 +109,7 @@ object UpstreamClient {
                 }
             }
             return discovered.toList().sortedWith(
-                compareBy<String>(
-                    { if (it == "openrouter/free") 0 else 1 },
-                    { if (it.contains("deepseek", ignoreCase = true) || it.contains("llama", ignoreCase = true) || it.contains("flash", ignoreCase = true)) 0 else 1 },
-                    { it.lowercase() }
-                )
+                compareBy<String>({ modelRank(it) }, { it.lowercase() })
             )
         } finally {
             conn.disconnect()
@@ -168,7 +181,7 @@ object UpstreamClient {
                     out.add(name)
                 }
             }
-            return out.toList().sorted()
+            return out.toList().sortedWith(compareBy<String>({ modelRank(it) }, { it.lowercase() }))
         } finally {
             conn.disconnect()
         }
@@ -177,9 +190,7 @@ object UpstreamClient {
     private fun isUsableChatModel(id: String, spec: ProviderSpec, obj: JSONObject): Boolean {
         if (id.isBlank()) return false
         if (isNonChatId(id)) return false
-        // Skip models explicitly marked inactive
         if (obj.has("active") && !obj.optBoolean("active", true)) return false
-        // OpenRouter: keep only :free models or zero-priced models
         if (spec.filterFreeOnly) {
             if (id.endsWith(":free") || id == "openrouter/free") return true
             val pricing = obj.optJSONObject("pricing")
@@ -206,15 +217,16 @@ object UpstreamClient {
         messages: List<ChatMessage>,
         temperature: Double?,
         maxTokens: Int?,
-        onStreamDelta: ((String) -> Unit)? = null
+        onStreamDelta: ((String) -> Unit)? = null,
+        onConnectionOpen: ((HttpURLConnection?) -> Unit)? = null
     ): UpstreamResponse {
         return when (spec.protocol) {
             ProviderProtocol.OPENAI_COMPATIBLE,
             ProviderProtocol.CLOUDFLARE_WORKERS -> executeOpenAiCompatible(
-                spec, apiKey, accountId, model, messages, temperature, maxTokens, onStreamDelta
+                spec, apiKey, accountId, model, messages, temperature, maxTokens, onStreamDelta, onConnectionOpen
             )
             ProviderProtocol.GEMINI_NATIVE -> executeGeminiNative(
-                spec, apiKey, model, messages, temperature, maxTokens, onStreamDelta
+                spec, apiKey, model, messages, temperature, maxTokens, onStreamDelta, onConnectionOpen
             )
         }
     }
@@ -227,7 +239,8 @@ object UpstreamClient {
         messages: List<ChatMessage>,
         temperature: Double?,
         maxTokens: Int?,
-        onStreamDelta: ((String) -> Unit)?
+        onStreamDelta: ((String) -> Unit)?,
+        onConnectionOpen: ((HttpURLConnection?) -> Unit)?
     ): UpstreamResponse {
         val stream = onStreamDelta != null
         val base = resolveBaseUrl(spec, accountId)
@@ -236,7 +249,6 @@ object UpstreamClient {
             put("model", model)
             put("stream", stream)
             if (temperature != null) {
-                // Z.ai rejects temperature == 0.0
                 val safeTemp = if (spec.id == "zai") temperature.coerceIn(0.05, 0.99) else temperature
                 put("temperature", safeTemp)
             }
@@ -245,7 +257,26 @@ object UpstreamClient {
             messages.forEach { m ->
                 arr.put(JSONObject().apply {
                     put("role", m.role)
-                    put("content", m.content)
+                    if (!m.imageBase64.isNullOrBlank()) {
+                        val mime = m.imageMimeType ?: "image/jpeg"
+                        val contentParts = JSONArray().apply {
+                            if (m.content.isNotBlank()) {
+                                put(JSONObject().apply {
+                                    put("type", "text")
+                                    put("text", m.content)
+                                })
+                            }
+                            put(JSONObject().apply {
+                                put("type", "image_url")
+                                put("image_url", JSONObject().apply {
+                                    put("url", "data:$mime;base64,${m.imageBase64}")
+                                })
+                            })
+                        }
+                        put("content", contentParts)
+                    } else {
+                        put("content", m.content)
+                    }
                 })
             }
             put("messages", arr)
@@ -264,6 +295,7 @@ object UpstreamClient {
                 setRequestProperty("X-Title", "ZenRoute Android Router")
             }
         }
+        onConnectionOpen?.invoke(conn)
 
         try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
@@ -313,6 +345,7 @@ object UpstreamClient {
                 )
             }
         } finally {
+            onConnectionOpen?.invoke(null)
             conn.disconnect()
         }
     }
@@ -324,7 +357,8 @@ object UpstreamClient {
         messages: List<ChatMessage>,
         temperature: Double?,
         maxTokens: Int?,
-        onStreamDelta: ((String) -> Unit)?
+        onStreamDelta: ((String) -> Unit)?,
+        onConnectionOpen: ((HttpURLConnection?) -> Unit)?
     ): UpstreamResponse {
         val stream = onStreamDelta != null
         val action = if (stream) "streamGenerateContent?alt=sse&key=$apiKey" else "generateContent?key=$apiKey"
@@ -334,10 +368,22 @@ object UpstreamClient {
         val contents = JSONArray()
         messages.filter { it.role != "system" }.forEach { msg ->
             val geminiRole = if (msg.role == "assistant") "model" else "user"
-            contents.put(JSONObject().apply {
-                put("role", geminiRole)
-                put("parts", JSONArray().put(JSONObject().put("text", msg.content)))
-            })
+            val parts = JSONArray()
+            if (msg.content.isNotBlank()) {
+                parts.put(JSONObject().put("text", msg.content))
+            }
+            if (!msg.imageBase64.isNullOrBlank()) {
+                parts.put(JSONObject().put("inlineData", JSONObject().apply {
+                    put("mimeType", msg.imageMimeType ?: "image/jpeg")
+                    put("data", msg.imageBase64)
+                }))
+            }
+            if (parts.length() > 0) {
+                contents.put(JSONObject().apply {
+                    put("role", geminiRole)
+                    put("parts", parts)
+                })
+            }
         }
         if (contents.length() == 0) {
             contents.put(JSONObject().apply {
@@ -367,6 +413,7 @@ object UpstreamClient {
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
         }
+        onConnectionOpen?.invoke(conn)
 
         try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
@@ -416,6 +463,7 @@ object UpstreamClient {
                 )
             }
         } finally {
+            onConnectionOpen?.invoke(null)
             conn.disconnect()
         }
     }

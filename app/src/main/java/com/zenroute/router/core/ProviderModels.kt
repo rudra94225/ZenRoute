@@ -61,7 +61,9 @@ data class ProviderRuntimeState(
 
 data class ChatMessage(
     val role: String,
-    val content: String
+    val content: String,
+    val imageBase64: String? = null,
+    val imageMimeType: String? = null
 )
 
 data class RouteResult(

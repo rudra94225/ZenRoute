@@ -20,8 +20,10 @@ data class RouterSettings(
     val selectedProviderId: String = "",
     val selectedModelId: String = "",
     val favorites: List<FavoriteModel> = emptyList(),
+    val blockedModels: Set<String> = emptySet(),
     val cachedModels: Map<String, List<String>> = emptyMap(),
     val accountIds: Map<String, String> = emptyMap(),
+    val updateRepo: String = "rudra94225/ZenRoute",
     val onboardingDone: Boolean = false,
     val profile: UserProfile = UserProfile()
 )
@@ -41,8 +43,10 @@ class AppPrefs(context: Context) {
             selectedProviderId = prefs.getString("selected_provider_id", "") ?: "",
             selectedModelId = prefs.getString("selected_model_id", "") ?: "",
             favorites = loadFavorites(),
+            blockedModels = loadBlockedModels(),
             cachedModels = loadCachedModels(),
             accountIds = loadAccountIds(),
+            updateRepo = prefs.getString("update_repo", "rudra94225/ZenRoute") ?: "rudra94225/ZenRoute",
             onboardingDone = prefs.getBoolean("onboarding_done", false),
             profile = UserProfile(
                 username = prefs.getString("username", "") ?: "",
@@ -79,6 +83,12 @@ class AppPrefs(context: Context) {
     fun setAutoFailoverEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("auto_failover", enabled).apply()
         _settings.value = _settings.value.copy(autoFailoverEnabled = enabled)
+    }
+
+    fun setUpdateRepo(repo: String) {
+        val clean = repo.trim().removePrefix("https://github.com/").removePrefix("http://github.com/").trim('/')
+        prefs.edit().putString("update_repo", clean).apply()
+        _settings.value = _settings.value.copy(updateRepo = clean)
     }
 
     fun setActiveSelection(providerId: String, modelId: String) {
@@ -124,12 +134,13 @@ class AppPrefs(context: Context) {
 
         var selProv = _settings.value.selectedProviderId
         var selModel = _settings.value.selectedModelId
-        if (cleaned.isNotEmpty()) {
+        val firstAllowed = cleaned.firstOrNull { !isModelBlocked(providerId, it) }
+        if (firstAllowed != null) {
             if (selProv.isBlank()) {
                 selProv = providerId
-                selModel = cleaned.first()
-            } else if (selProv == providerId && (selModel.isBlank() || selModel !in cleaned)) {
-                selModel = cleaned.first()
+                selModel = firstAllowed
+            } else if (selProv == providerId && (selModel.isBlank() || selModel !in cleaned || isModelBlocked(providerId, selModel))) {
+                selModel = firstAllowed
             }
             prefs.edit()
                 .putString("selected_provider_id", selProv)
@@ -174,6 +185,60 @@ class AppPrefs(context: Context) {
         return _settings.value.favorites.count { it.providerId == providerId }
     }
 
+    fun blockKey(providerId: String, modelId: String): String = "$providerId::$modelId"
+
+    fun isModelBlocked(providerId: String, modelId: String): Boolean {
+        return blockKey(providerId, modelId) in _settings.value.blockedModels
+    }
+
+    fun blockedCountForProvider(providerId: String): Int {
+        val prefix = "$providerId::"
+        return _settings.value.blockedModels.count { it.startsWith(prefix) }
+    }
+
+    /**
+     * Toggles block state for a model. Returns true if now blocked, false if unblocked.
+     * Automatically removes from favorites and shifts active selection if it was active.
+     */
+    fun toggleBlockedModel(providerId: String, modelId: String): Boolean {
+        val key = blockKey(providerId, modelId)
+        val updated = _settings.value.blockedModels.toMutableSet()
+        val nowBlocked = if (key in updated) {
+            updated.remove(key)
+            false
+        } else {
+            updated.add(key)
+            true
+        }
+        val arr = JSONArray()
+        updated.forEach { arr.put(it) }
+        prefs.edit().putString("blocked_models", arr.toString()).apply()
+
+        var favs = _settings.value.favorites
+        var selProv = _settings.value.selectedProviderId
+        var selModel = _settings.value.selectedModelId
+
+        if (nowBlocked) {
+            if (favs.any { it.providerId == providerId && it.modelId == modelId }) {
+                favs = favs.filterNot { it.providerId == providerId && it.modelId == modelId }
+                persistFavorites(favs)
+            }
+            if (selProv == providerId && selModel == modelId) {
+                val cached = _settings.value.cachedModels[providerId].orEmpty()
+                selModel = cached.firstOrNull { blockKey(providerId, it) !in updated }.orEmpty()
+                prefs.edit().putString("selected_model_id", selModel).apply()
+            }
+        }
+
+        _settings.value = _settings.value.copy(
+            blockedModels = updated,
+            favorites = favs,
+            selectedProviderId = selProv,
+            selectedModelId = selModel
+        )
+        return nowBlocked
+    }
+
     private fun persistFavorites(list: List<FavoriteModel>) {
         val arr = JSONArray()
         list.forEach { fav ->
@@ -199,6 +264,19 @@ class AppPrefs(context: Context) {
                 }
             }
         }.getOrDefault(emptyList())
+    }
+
+    private fun loadBlockedModels(): Set<String> {
+        val raw = prefs.getString("blocked_models", null) ?: return emptySet()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "")
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        }.getOrDefault(emptySet())
     }
 
     private fun loadCachedModels(): Map<String, List<String>> {
