@@ -759,7 +759,7 @@ fun ChatScreen(
                 }
             }
 
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = showScrollDown,
                 enter = fadeIn() + scaleIn(ZenMotion.snappySpring()),
                 exit = fadeOut() + scaleOut(),
