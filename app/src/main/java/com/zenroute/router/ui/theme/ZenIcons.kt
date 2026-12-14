@@ -452,4 +452,20 @@ object ZenIcons {
             }
         }
     }
+    val ArrowDown: ImageVector by lazy {
+        strokeIcon("ArrowDown") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.1f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 5f)
+                lineTo(12f, 19f)
+                moveTo(6.5f, 13.5f)
+                lineTo(12f, 19f)
+                lineTo(17.5f, 13.5f)
+            }
+        }
+    }
 }
