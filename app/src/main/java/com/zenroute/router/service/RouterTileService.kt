@@ -15,12 +15,14 @@ class RouterTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val app = application as ZenRouteApp
-        if (app.proxyServer.isRunning) {
+        val wasRunning = app.proxyServer.isRunning
+        if (wasRunning) {
             ProxyForegroundService.stop(this)
+            syncTile(overrideRunning = false)
         } else {
             ProxyForegroundService.start(this)
+            syncTile(overrideRunning = true)
         }
-        syncTile(!app.proxyServer.isRunning)
     }
 
     private fun syncTile(overrideRunning: Boolean? = null) {

@@ -5,11 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import com.zenroute.router.MainActivity
 import com.zenroute.router.R
@@ -21,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ProxyForegroundService : Service() {
 
@@ -38,6 +41,7 @@ class ProxyForegroundService : Service() {
         val app = application as ZenRouteApp
         if (intent?.action == ACTION_STOP) {
             app.proxyServer.stop()
+            requestTileRefresh()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -60,14 +64,30 @@ class ProxyForegroundService : Service() {
         }
 
         serviceScope.launch(Dispatchers.IO) {
-            runCatching {
+            val startRes = runCatching {
                 app.proxyServer.start(settings.port, settings.lanEnabled)
+            }
+            withContext(Dispatchers.Main.immediate) {
+                startRes.onSuccess {
+                    requestTileRefresh()
+                }.onFailure { err ->
+                    app.routerEngine.setServerRunning(
+                        running = false,
+                        port = settings.port,
+                        lanEnabled = settings.lanEnabled,
+                        statusOverride = "Port ${settings.port} unavailable: ${err.message?.take(48) ?: "bind failed"}"
+                    )
+                    requestTileRefresh()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
 
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             app.routerEngine.snapshot.collectLatest { snap ->
+                if (!snap.isRunning && !app.proxyServer.isRunning) return@collectLatest
                 val host = if (snap.lanEnabled) "LAN :${snap.port}" else "Local :${snap.port}"
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.notify(
@@ -86,7 +106,17 @@ class ProxyForegroundService : Service() {
         monitorJob?.cancel()
         serviceScope.cancel()
         (application as ZenRouteApp).proxyServer.stop()
+        requestTileRefresh()
         super.onDestroy()
+    }
+
+    private fun requestTileRefresh() {
+        runCatching {
+            TileService.requestListeningState(
+                applicationContext,
+                ComponentName(applicationContext, RouterTileService::class.java)
+            )
+        }
     }
 
     private fun ensureChannel() {
@@ -145,10 +175,8 @@ class ProxyForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, ProxyForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            // Safe from any app/background state on API 26+ (avoids BackgroundServiceStartNotAllowedException)
+            context.stopService(Intent(context, ProxyForegroundService::class.java))
         }
     }
 }
