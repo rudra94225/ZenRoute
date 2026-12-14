@@ -4,18 +4,11 @@ import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,21 +36,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,7 +62,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -80,8 +75,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zenroute.router.ZenRouteApp
+import com.zenroute.router.core.AttachmentReadResult
+import com.zenroute.router.core.ChatAttachmentPayload
 import com.zenroute.router.core.ChatFileParser
-import com.zenroute.router.core.ChatHistoryStore
 import com.zenroute.router.core.ChatMessage
 import com.zenroute.router.core.ChatSegment
 import com.zenroute.router.core.ChatSession
@@ -97,20 +93,15 @@ import com.zenroute.router.ui.onboarding.TourAnchors
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
 import com.zenroute.router.ui.theme.ZenIcons
-import com.zenroute.router.ui.theme.ZenMotion
 import com.zenroute.router.ui.theme.ZenType
 import com.zenroute.router.ui.theme.tactilePress
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
 
 private const val PLAYGROUND_SYSTEM_PROMPT =
     "You are a direct, helpful AI assistant. Reply directly to the user without narrating your internal thought process. " +
@@ -131,6 +122,16 @@ fun ChatScreen(
     val settings by app.appPrefs.settings.collectAsState()
     val providerStates by app.cooldownManager.states.collectAsState()
     val savedSessions by app.chatHistoryStore.sessions.collectAsState()
+    val activeTasks by app.chatTaskManager.activeTasks.collectAsState()
+
+    // Track current session ID reactively across tab switches and new chats
+    var sessionId by rememberSaveable {
+        mutableStateOf(savedSessions.firstOrNull()?.id ?: UUID.randomUUID().toString())
+    }
+    val currentSession = remember(savedSessions, sessionId) {
+        savedSessions.firstOrNull { it.id == sessionId }
+    }
+    val bubbles = currentSession?.messages.orEmpty()
 
     val connectedStates = providerStates.filter { it.hasKey }
     val activeState = connectedStates.firstOrNull { it.spec.id == settings.selectedProviderId }
@@ -148,22 +149,27 @@ fun ChatScreen(
         it.providerId in connectedIds && !app.appPrefs.isModelBlocked(it.providerId, it.modelId)
     }
 
+    // Background execution states
+    val currentTask = activeTasks[sessionId]
+    val isCurrentSessionSending = currentTask != null
+    val otherRunningTasks = remember(activeTasks, sessionId) {
+        activeTasks.values.filter { it.sessionId != sessionId }
+    }
+    val busyModelKeysOther = remember(otherRunningTasks) {
+        otherRunningTasks.map { it.modelKey }.toSet()
+    }
+    val activeModelBusyTask = remember(activeState?.spec?.id, activeModel, otherRunningTasks) {
+        if (activeState == null || activeModel.isBlank()) null
+        else otherRunningTasks.firstOrNull { it.providerId == activeState.spec.id && it.modelId == activeModel }
+    }
+
     var pickerProvider by remember { mutableStateOf<ProviderSpec?>(null) }
     var showHistorySheet by remember { mutableStateOf(false) }
-
-    var sessionId by remember { mutableStateOf(savedSessions.firstOrNull()?.id ?: UUID.randomUUID().toString()) }
-    var sessionCreatedAt by remember { mutableLongStateOf(savedSessions.firstOrNull()?.createdAtMs ?: System.currentTimeMillis()) }
-    val bubbles = remember {
-        mutableStateListOf<SavedChatMessage>().apply {
-            savedSessions.firstOrNull()?.messages?.let { addAll(it) }
-        }
-    }
+    var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
 
     var draft by remember { mutableStateOf("") }
     var pendingAttachment by remember { mutableStateOf<PickedAttachment?>(null) }
-    var isSending by remember { mutableStateOf(false) }
-    var activeJob by remember { mutableStateOf<Job?>(null) }
-    val activeConnRef = remember { AtomicReference<HttpURLConnection?>(null) }
+    var isReadingAttachment by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val showScrollDown by remember {
@@ -181,186 +187,60 @@ fun ChatScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            isReadingAttachment = true
             scope.launch(Dispatchers.IO) {
-                val parsed = FileExportHelper.readPickedAttachment(context, uri)
+                val res = FileExportHelper.readPickedAttachmentDetailed(context, uri)
                 withContext(Dispatchers.Main) {
-                    if (parsed != null) {
-                        pendingAttachment = parsed
-                        Toast.makeText(context, "Attached ${parsed.displayName}", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(context, "Could not read selected file", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-        }
-    }
-
-    fun persistCurrentChat() {
-        if (bubbles.isEmpty()) return
-        val firstUser = bubbles.firstOrNull { it.role == "user" }?.content.orEmpty()
-        app.chatHistoryStore.upsertSession(
-            ChatSession(
-                id = sessionId,
-                title = ChatHistoryStore.buildTitle(firstUser),
-                createdAtMs = sessionCreatedAt,
-                updatedAtMs = System.currentTimeMillis(),
-                providerId = activeState?.spec?.id.orEmpty(),
-                modelId = activeModel,
-                messages = bubbles.toList()
-            )
-        )
-    }
-
-    fun killActiveTask() {
-        val conn = activeConnRef.getAndSet(null)
-        if (conn != null) {
-            scope.launch(Dispatchers.IO) { runCatching { conn.disconnect() } }
-        }
-        activeJob?.cancel()
-        activeJob = null
-        isSending = false
-        val lastIdx = bubbles.lastIndex
-        if (lastIdx >= 0 && bubbles[lastIdx].role == "assistant") {
-            val cur = bubbles[lastIdx]
-            if (cur.meta == "Routing..." || cur.meta == "Thinking..." || cur.meta == "Streaming...") {
-                bubbles[lastIdx] = cur.copy(
-                    content = cur.content.ifBlank { "Stopped. Switch provider or model and send again." },
-                    meta = "Stopped by user"
-                )
-                persistCurrentChat()
-            }
-        }
-        Toast.makeText(context, "Stopped — ready to switch AI", Toast.LENGTH_SHORT).show()
-    }
-
-    fun sendPrompt(overridePrompt: String? = null) {
-        val promptText = (overridePrompt ?: draft).trim()
-        val attached = pendingAttachment
-        if (promptText.isBlank() && attached == null) return
-        if (isSending) return
-
-        draft = ""
-        pendingAttachment = null
-        isSending = true
-
-        val displayContent = promptText.ifBlank {
-            if (attached?.isImage == true) "Analyze this image." else "Analyze this file."
-        }
-        val userBubble = SavedChatMessage(
-            id = System.nanoTime(),
-            role = "user",
-            content = displayContent,
-            attachmentSummary = attached?.displayName.orEmpty()
-        )
-        val replyId = System.nanoTime() + 1L
-        bubbles.add(userBubble)
-        bubbles.add(SavedChatMessage(replyId, "assistant", "", "", "Routing..."))
-        persistCurrentChat()
-
-        val apiMessages = ArrayList<ChatMessage>()
-        apiMessages.add(ChatMessage("system", PLAYGROUND_SYSTEM_PROMPT))
-        val prior = bubbles.filter { it.id != replyId && it.id != userBubble.id }.takeLast(12)
-        prior.forEach { apiMessages.add(ChatMessage(it.role, it.content)) }
-
-        val finalUserText = buildString {
-            append(displayContent)
-            if (attached != null && !attached.isImage && !attached.textContent.isNullOrBlank()) {
-                append("\n\n")
-                append(attached.textContent)
-            }
-        }
-        apiMessages.add(
-            ChatMessage(
-                role = "user",
-                content = finalUserText,
-                imageBase64 = if (attached?.isImage == true) attached.imageBase64 else null,
-                imageMimeType = if (attached?.isImage == true) attached.mimeType else null
-            )
-        )
-
-        val targetProvider = activeState?.spec?.id
-        val targetModel = activeModel
-
-        activeJob = scope.launch {
-            try {
-                val rawContentSb = StringBuilder()
-                val rawThinkSb = StringBuilder()
-
-                fun pushLiveUpdate(isThinkingOnly: Boolean) {
-                    val split = synchronized(rawContentSb) {
-                        ReasoningCleaner.split(rawContentSb.toString(), rawThinkSb.toString())
-                    }
-                    scope.launch(Dispatchers.Main.immediate) {
-                        val idx = bubbles.indexOfFirst { it.id == replyId }
-                        if (idx >= 0) {
-                            bubbles[idx] = bubbles[idx].copy(
-                                content = split.answer,
-                                thinking = split.thinking,
-                                meta = if (split.answer.isBlank() && (isThinkingOnly || split.thinking.isNotBlank()))
-                                    "Thinking..."
-                                else "Streaming..."
-                            )
+                    isReadingAttachment = false
+                    when (res) {
+                        is AttachmentReadResult.Success -> {
+                            pendingAttachment = res.attachment
+                            Toast.makeText(
+                                context,
+                                "Attached ${res.attachment.displayName} (${FileExportHelper.formatBytes(res.attachment.sizeBytes)})",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        is AttachmentReadResult.Error -> {
+                            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
                         }
                     }
                 }
-
-                val res = app.routerEngine.routeChat(
-                    requestedModel = targetModel,
-                    preferredProviderId = targetProvider,
-                    messages = apiMessages,
-                    onStreamDelta = { delta ->
-                        synchronized(rawContentSb) { rawContentSb.append(delta) }
-                        pushLiveUpdate(isThinkingOnly = false)
-                    },
-                    onThinkingDelta = { tDelta ->
-                        synchronized(rawContentSb) { rawThinkSb.append(tDelta) }
-                        pushLiveUpdate(isThinkingOnly = true)
-                    },
-                    onConnectionOpen = { conn -> activeConnRef.set(conn) }
-                )
-                val idx = bubbles.indexOfFirst { it.id == replyId }
-                if (idx >= 0) {
-                    val failoverTag = if (res.failoverCount > 0) " • failover x${res.failoverCount}" else ""
-                    bubbles[idx] = bubbles[idx].copy(
-                        content = res.content,
-                        thinking = res.thinking,
-                        meta = "${res.providerName} • ${res.modelUsed.substringAfterLast('/')} • ${res.latencyMs}ms$failoverTag"
-                    )
-                }
-                persistCurrentChat()
-            } catch (_: CancellationException) {
-                // Handled cleanly by killActiveTask()
-            } catch (e: Exception) {
-                val idx = bubbles.indexOfFirst { it.id == replyId }
-                if (idx >= 0) {
-                    bubbles[idx] = bubbles[idx].copy(
-                        content = e.message ?: "Request failed",
-                        meta = "Error"
-                    )
-                }
-                persistCurrentChat()
-            } finally {
-                activeConnRef.set(null)
-                isSending = false
-                activeJob = null
             }
         }
     }
 
+    /**
+     * Opens a fresh chat WITHOUT killing any running task in the previous chat.
+     * Automatically shifts the new chat to an idle provider/model so work continues uninterrupted!
+     */
     fun startNewChat() {
-        if (isSending) killActiveTask()
-        sessionId = UUID.randomUUID().toString()
-        sessionCreatedAt = System.currentTimeMillis()
-        bubbles.clear()
+        val newId = UUID.randomUUID().toString()
+        sessionId = newId
         pendingAttachment = null
+        draft = ""
+
+        val idleChoice = app.chatTaskManager.findIdleProviderAndModel(excludingSessionId = newId)
+        if (idleChoice != null &&
+            (activeTasks.isNotEmpty() || activeState == null || activeModel.isBlank())
+        ) {
+            val curKey = "${activeState?.spec?.id.orEmpty()}::$activeModel"
+            val busyNow = app.chatTaskManager.busyModelKeys(excludingSessionId = newId)
+            if (curKey in busyNow || activeState == null || activeModel.isBlank()) {
+                app.appPrefs.setActiveSelection(idleChoice.first, idleChoice.second)
+                val idleProvName = app.providerRegistry.findById(idleChoice.first)?.name ?: idleChoice.first
+                Toast.makeText(
+                    context,
+                    "Previous chat running in background • switched to $idleProvName",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     fun loadSession(session: ChatSession) {
-        if (isSending) killActiveTask()
         sessionId = session.id
-        sessionCreatedAt = session.createdAtMs
-        bubbles.clear()
-        bubbles.addAll(session.messages)
+        pendingAttachment = null
         if (session.providerId.isNotBlank() && session.modelId.isNotBlank() &&
             !app.appPrefs.isModelBlocked(session.providerId, session.modelId)
         ) {
@@ -369,7 +249,7 @@ fun ChatScreen(
         showHistorySheet = false
     }
 
-    LaunchedEffect(bubbles.size) {
+    LaunchedEffect(bubbles.size, sessionId) {
         if (bubbles.isNotEmpty()) {
             listState.animateScrollToItem(bubbles.lastIndex)
         }
@@ -383,7 +263,7 @@ fun ChatScreen(
             .imePadding()
             .padding(bottom = 96.dp)
     ) {
-        // Minimalist Flagship Top Bar
+        // Minimalist Gemini-inspired Top Bar
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -396,13 +276,22 @@ fun ChatScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // History icon + count (+ amber live dot when background tasks are running!)
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
-                        .background(ZenColors.SurfaceCard)
-                        .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .background(
+                            if (otherRunningTasks.isNotEmpty()) ZenColors.AccentAmberContainer
+                            else ZenColors.SurfaceCard
+                        )
+                        .border(
+                            1.dp,
+                            if (otherRunningTasks.isNotEmpty()) ZenColors.AccentAmber.copy(alpha = 0.55f)
+                            else ZenColors.HairlineMid,
+                            RoundedCornerShape(ConcentricTokens.ChipRadius)
+                        )
                         .tactilePress { showHistorySheet = true }
-                        .padding(horizontal = 11.dp, vertical = 8.dp)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -411,44 +300,47 @@ fun ChatScreen(
                         Icon(
                             imageVector = ZenIcons.History,
                             contentDescription = "Chat History",
-                            tint = ZenColors.TextPrimary,
+                            tint = if (otherRunningTasks.isNotEmpty()) ZenColors.AccentAmber else ZenColors.TextPrimary,
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "${savedSessions.size}",
-                            style = ZenType.MonoBadge.copy(color = ZenColors.TextPrimary)
+                            text = if (otherRunningTasks.isNotEmpty())
+                                "${savedSessions.size} • ${otherRunningTasks.size} live"
+                            else "${savedSessions.size}",
+                            style = ZenType.MonoBadge.copy(
+                                color = if (otherRunningTasks.isNotEmpty()) ZenColors.AccentAmber else ZenColors.TextPrimary
+                            )
                         )
                     }
                 }
 
-                // Centered Active Model Pill with provider color dot
+                // Centered Current Model Selector Pill
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(horizontal = 10.dp)
+                        .padding(horizontal = 8.dp)
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(ZenColors.SurfaceCard)
-                        .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                        .border(
+                            1.dp,
+                            if (activeModelBusyTask != null) ZenColors.AccentAmber.copy(alpha = 0.55f)
+                            else ZenColors.HairlineMid,
+                            RoundedCornerShape(ConcentricTokens.ChipRadius)
+                        )
                         .tactilePress(enabled = activeState != null) {
                             activeState?.let { pickerProvider = it.spec }
                         }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (activeState != null) {
-                        Box(
-                            modifier = Modifier
-                                .padding(end = 6.dp)
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(Color(activeState.spec.accentHex))
-                        )
-                    }
                     Text(
                         text = if (activeModel.isNotBlank()) activeModel.substringAfterLast('/')
                         else "Add a free key",
-                        style = ZenType.CardTitle.copy(fontSize = 14.sp),
+                        style = ZenType.CardTitle.copy(
+                            fontSize = 14.sp,
+                            color = if (activeModelBusyTask != null) ZenColors.AccentAmber else ZenColors.TextPrimary
+                        ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
@@ -463,24 +355,75 @@ fun ChatScreen(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(ZenColors.SurfaceCard)
-                        .border(1.dp, ZenColors.HairlineTop, CircleShape)
-                        .tactilePress(confirmHaptic = true) { startNewChat() },
-                    contentAlignment = Alignment.Center
+                // Quick Rename active chat + New Chat buttons
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = ZenIcons.Plus,
-                        contentDescription = "New Chat",
-                        tint = ZenColors.AccentMint,
-                        modifier = Modifier.size(17.dp)
+                    if (currentSession != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(ZenColors.SurfaceCard)
+                                .border(1.dp, ZenColors.HairlineMid, CircleShape)
+                                .tactilePress { renamingSession = currentSession },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = ZenIcons.Edit,
+                                contentDescription = "Rename Current Chat",
+                                tint = ZenColors.TextSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(ZenColors.SurfaceCard)
+                            .border(1.dp, ZenColors.HairlineMid, CircleShape)
+                            .tactilePress(confirmHaptic = true) { startNewChat() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = ZenIcons.Plus,
+                            contentDescription = "New Chat",
+                            tint = ZenColors.AccentMint,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+            }
+
+            // Current Chat Title Bar (tappable to rename quickly)
+            if (currentSession != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tactilePress { renamingSession = currentSession }
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = currentSession.title,
+                        style = ZenType.MicroLabel.copy(color = ZenColors.TextSecondary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "Rename",
+                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentBlue),
+                        modifier = Modifier.padding(start = 8.dp)
                     )
                 }
             }
 
+            // Compact Horizontal Strip: Favorites + Connected Providers (highlights busy ones!)
             if (validFavorites.isNotEmpty() || connectedStates.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -490,21 +433,30 @@ fun ChatScreen(
                 ) {
                     validFavorites.forEach { fav ->
                         val isCurrent = activeState?.spec?.id == fav.providerId && activeModel == fav.modelId
+                        val isBusyOther = "${fav.providerId}::${fav.modelId}" in busyModelKeysOther
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                                 .background(
-                                    if (isCurrent) ZenColors.AccentAmberContainer else ZenColors.SurfaceLowest
+                                    when {
+                                        isBusyOther -> ZenColors.AccentAmberContainer
+                                        isCurrent -> ZenColors.AccentAmber.copy(alpha = 0.18f)
+                                        else -> ZenColors.SurfaceLowest
+                                    }
                                 )
                                 .border(
                                     1.dp,
-                                    if (isCurrent) ZenColors.AccentAmber.copy(alpha = 0.55f) else ZenColors.HairlineMid,
+                                    when {
+                                        isBusyOther -> ZenColors.AccentAmber.copy(alpha = 0.65f)
+                                        isCurrent -> ZenColors.AccentAmber.copy(alpha = 0.55f)
+                                        else -> ZenColors.HairlineMid
+                                    },
                                     RoundedCornerShape(ConcentricTokens.ChipRadius)
                                 )
-                                .tactilePress {
+                                .tactilePress(enabled = !isBusyOther) {
                                     app.appPrefs.setActiveSelection(fav.providerId, fav.modelId)
                                 }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
@@ -515,9 +467,10 @@ fun ChatScreen(
                                 modifier = Modifier.size(11.dp)
                             )
                             Text(
-                                text = fav.modelId.substringAfterLast('/'),
+                                text = if (isBusyOther) "${fav.modelId.substringAfterLast('/')} (busy)"
+                                else fav.modelId.substringAfterLast('/'),
                                 style = ZenType.MicroLabel.copy(
-                                    color = if (isCurrent) ZenColors.AccentAmber else ZenColors.TextPrimary
+                                    color = if (isCurrent || isBusyOther) ZenColors.AccentAmber else ZenColors.TextPrimary
                                 ),
                                 maxLines = 1
                             )
@@ -527,6 +480,7 @@ fun ChatScreen(
                     connectedStates.forEach { st ->
                         val active = activeState?.spec?.id == st.spec.id
                         val accent = Color(st.spec.accentHex)
+                        val provHasBusy = otherRunningTasks.any { it.providerId == st.spec.id }
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
@@ -537,12 +491,15 @@ fun ChatScreen(
                                     RoundedCornerShape(ConcentricTokens.ChipRadius)
                                 )
                                 .tactilePress {
-                                    val firstAllowed = st.availableModels.firstOrNull {
-                                        !app.appPrefs.isModelBlocked(st.spec.id, it)
-                                    }.orEmpty()
-                                    app.appPrefs.setActiveSelection(st.spec.id, firstAllowed)
+                                    val allowedModels = st.availableModels.filterNot {
+                                        app.appPrefs.isModelBlocked(st.spec.id, it)
+                                    }
+                                    // Prefer an idle model on this provider first!
+                                    val pick = allowedModels.firstOrNull { "${st.spec.id}::$it" !in busyModelKeysOther }
+                                        ?: allowedModels.firstOrNull().orEmpty()
+                                    app.appPrefs.setActiveSelection(st.spec.id, pick)
                                 }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -550,7 +507,7 @@ fun ChatScreen(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(accent)
+                                    .background(if (provHasBusy) ZenColors.AccentAmber else accent)
                             )
                             Text(
                                 text = st.spec.name,
@@ -560,6 +517,42 @@ fun ChatScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // Busy Model Guard Banner (if selected model is currently working in another chat)
+            if (activeModelBusyTask != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ZenColors.AccentAmberContainer)
+                        .border(1.dp, ZenColors.AccentAmber.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${activeModel.substringAfterLast('/')} is working in another chat",
+                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "Switch to Idle",
+                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint),
+                        modifier = Modifier
+                            .tactilePress(confirmHaptic = true) {
+                                val idle = app.chatTaskManager.findIdleProviderAndModel(excludingSessionId = sessionId)
+                                if (idle != null) {
+                                    app.appPrefs.setActiveSelection(idle.first, idle.second)
+                                } else {
+                                    Toast.makeText(context, "All models are currently busy — pick another provider", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(start = 10.dp)
+                    )
                 }
             }
         }
@@ -586,72 +579,24 @@ fun ChatScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 36.dp, bottom = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                                .padding(top = 44.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(ZenColors.AccentMintContainer)
-                                    .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = ZenIcons.Spark,
-                                    contentDescription = null,
-                                    tint = ZenColors.AccentMint,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = if (settings.profile.username.isNotBlank())
-                                        "Hi ${settings.profile.username}"
-                                    else "ZenRoute",
-                                    style = ZenType.DisplayHero.copy(color = ZenColors.AccentMint)
-                                )
-                                Text(
-                                    text = "What would you like to build or study today?",
-                                    style = ZenType.SectionTitle.copy(color = ZenColors.TextSecondary)
-                                )
-                            }
-
-                            // Starter Prompt Chips for zero-friction first run
-                            val starters = listOf(
-                                "Explain a tricky topic simply",
-                                "Write a clean Python script file",
-                                "Compare two approaches in a table"
+                            Text(
+                                text = if (settings.profile.username.isNotBlank())
+                                    "Hi ${settings.profile.username}"
+                                else "ZenRoute",
+                                style = ZenType.DisplayHero.copy(color = ZenColors.AccentMint)
                             )
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                starters.forEach { prompt ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
-                                            .background(ZenColors.SurfaceCard)
-                                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
-                                            .tactilePress(enabled = activeState != null) {
-                                                sendPrompt(prompt)
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = prompt,
-                                            style = ZenType.Body.copy(color = ZenColors.TextPrimary)
-                                        )
-                                        Icon(
-                                            imageVector = ZenIcons.ArrowUpRight,
-                                            contentDescription = null,
-                                            tint = ZenColors.AccentMint,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            }
+                            Text(
+                                text = "What would you like to build or study today?",
+                                style = ZenType.SectionTitle.copy(color = ZenColors.TextSecondary)
+                            )
+                            Text(
+                                text = "Full files up to 50 MB (zero truncation), background multi-chat tasks, renameable chat history, and rich Markdown.",
+                                style = ZenType.Body,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
                         }
                     }
                 }
@@ -674,10 +619,10 @@ fun ChatScreen(
                                             bottomEnd = 8.dp
                                         )
                                     )
-                                    .background(ZenColors.SurfaceCardHigh)
+                                    .background(Color(0xFF1A1D24))
                                     .border(
                                         1.dp,
-                                        ZenColors.HairlineTop,
+                                        ZenColors.HairlineMid,
                                         RoundedCornerShape(
                                             topStart = 24.dp,
                                             topEnd = 24.dp,
@@ -759,9 +704,10 @@ fun ChatScreen(
                 }
             }
 
-            androidx.compose.animation.AnimatedVisibility(
+            // Floating Scroll-to-Bottom Button
+            AnimatedVisibility(
                 visible = showScrollDown,
-                enter = fadeIn() + scaleIn(ZenMotion.snappySpring()),
+                enter = fadeIn() + scaleIn(),
                 exit = fadeOut() + scaleOut(),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -769,9 +715,9 @@ fun ChatScreen(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(38.dp)
                         .clip(CircleShape)
-                        .background(ZenColors.SurfaceFloating)
+                        .background(Color(0xE81C2029))
                         .border(1.dp, ZenColors.HairlineTop, CircleShape)
                         .tactilePress {
                             scope.launch {
@@ -790,7 +736,25 @@ fun ChatScreen(
             }
         }
 
-        // Pending Attachment Chip
+        // Loading / Pending Attachment Chip
+        if (isReadingAttachment) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ZenColors.SurfaceCardHigh)
+                    .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Reading full file (up to 50 MB)...",
+                    style = ZenType.MonoBadge.copy(color = ZenColors.AccentMint)
+                )
+            }
+        }
+
         pendingAttachment?.let { att ->
             Row(
                 modifier = Modifier
@@ -799,12 +763,12 @@ fun ChatScreen(
                     .clip(RoundedCornerShape(14.dp))
                     .background(ZenColors.SurfaceCardHigh)
                     .border(1.dp, ZenColors.AccentBlue.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "📎 ${att.displayName} (${FileExportHelper.formatBytes(att.sizeBytes)})",
+                    text = "📎 ${att.displayName} (${FileExportHelper.formatBytes(att.sizeBytes)} • Full)",
                     style = ZenType.MonoBadge.copy(color = ZenColors.AccentBlue),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -818,35 +782,40 @@ fun ChatScreen(
             }
         }
 
-        // Floating Liquid Glass Pill Composer
+        // Sleek Gemini-Style Floating Pill Composer
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(28.dp))
-                .background(ZenColors.SurfaceCard)
+                .background(Color(0xFF151820))
                 .border(
                     width = 1.dp,
-                    color = if (isSending) ZenColors.AccentCoral.copy(alpha = 0.55f) else ZenColors.HairlineTop,
+                    color = when {
+                        isCurrentSessionSending -> ZenColors.AccentCoral.copy(alpha = 0.5f)
+                        activeModelBusyTask != null -> ZenColors.AccentAmber.copy(alpha = 0.5f)
+                        else -> ZenColors.HairlineTop
+                    },
                     shape = RoundedCornerShape(28.dp)
                 )
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // Attach Any File / Image up to 50 MB
             Box(
                 modifier = Modifier
-                    .size(42.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
-                    .background(if (pendingAttachment != null) ZenColors.AccentBlueContainer else Color.Transparent)
-                    .tactilePress(enabled = !isSending) {
+                    .background(if (pendingAttachment != null) ZenColors.AccentBlue.copy(alpha = 0.18f) else Color.Transparent)
+                    .tactilePress(enabled = !isCurrentSessionSending && !isReadingAttachment) {
                         filePickerLauncher.launch(arrayOf("*/*"))
                     },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = ZenIcons.Attach,
-                    contentDescription = "Attach File or Image",
+                    contentDescription = "Attach Any File (Up to 50 MB)",
                     tint = if (pendingAttachment != null) ZenColors.AccentBlue else ZenColors.TextSecondary,
                     modifier = Modifier.size(20.dp)
                 )
@@ -860,9 +829,12 @@ fun ChatScreen(
             ) {
                 if (draft.isEmpty()) {
                     Text(
-                        text = if (isSending) "Tap Stop to cancel & switch AI..."
-                        else if (activeModel.isNotBlank()) "Ask ${activeModel.substringAfterLast('/')}..."
-                        else "Add a free API key in Keys first...",
+                        text = when {
+                            isCurrentSessionSending -> "Running — tap + for a new chat or ■ to stop"
+                            activeModelBusyTask != null -> "Model busy in another chat — pick an idle model"
+                            activeModel.isNotBlank() -> "Ask ${activeModel.substringAfterLast('/')}..."
+                            else -> "Add a free API key in Keys first..."
+                        },
                         style = TextStyle(
                             fontFamily = FontFamily.SansSerif,
                             fontSize = 15.sp,
@@ -887,47 +859,111 @@ fun ChatScreen(
                 )
             }
 
-            AnimatedContent(
-                targetState = isSending,
-                transitionSpec = {
-                    (scaleIn(ZenMotion.snappySpring()) + fadeIn()) togetherWith
-                        (scaleOut() + fadeOut())
-                },
-                label = "sendStopMorph"
-            ) { sendingNow ->
-                if (sendingNow) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(ZenColors.AccentCoral)
-                            .tactilePress(confirmHaptic = true) { killActiveTask() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = ZenIcons.Stop,
-                            contentDescription = "Stop Task",
-                            tint = ZenColors.VoidBlack,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                } else {
-                    val canSend = draft.isNotBlank() || pendingAttachment != null
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(if (canSend) ZenColors.AccentMint else ZenColors.SurfaceElevated)
-                            .tactilePress(enabled = canSend, confirmHaptic = true) { sendPrompt() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = ZenIcons.Send,
-                            contentDescription = "Send",
-                            tint = if (canSend) ZenColors.VoidBlack else ZenColors.TextTertiary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+            // Send OR Instant Stop Button (only stops THIS chat; background chats keep running!)
+            if (isCurrentSessionSending) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(ZenColors.AccentCoral)
+                        .tactilePress(confirmHaptic = true) {
+                            app.chatTaskManager.stopTask(sessionId)
+                            Toast.makeText(context, "Stopped this chat", Toast.LENGTH_SHORT).show()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = ZenIcons.Stop,
+                        contentDescription = "Stop Task",
+                        tint = ZenColors.VoidBlack,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            } else {
+                val canSend = (draft.isNotBlank() || pendingAttachment != null) &&
+                    !isReadingAttachment &&
+                    activeState != null &&
+                    activeModel.isNotBlank() &&
+                    activeModelBusyTask == null
+
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (canSend) ZenColors.AccentMint else Color(0xFF222632))
+                        .tactilePress(enabled = canSend, confirmHaptic = true) {
+                            val spec = activeState?.spec ?: return@tactilePress
+                            val promptText = draft.trim()
+                            val attached = pendingAttachment
+                            draft = ""
+                            pendingAttachment = null
+
+                            val displayContent = promptText.ifBlank {
+                                when {
+                                    attached?.isImage == true -> "Analyze this image."
+                                    attached != null -> "Analyze this attached file completely."
+                                    else -> ""
+                                }
+                            }
+
+                            val apiMessages = ArrayList<ChatMessage>()
+                            apiMessages.add(ChatMessage("system", PLAYGROUND_SYSTEM_PROMPT))
+                            bubbles.takeLast(12).forEach { apiMessages.add(ChatMessage(it.role, it.content)) }
+
+                            val finalUserText = buildString {
+                                append(displayContent)
+                                if (attached != null && !attached.isImage && !attached.isBinaryFile && !attached.textContent.isNullOrBlank()) {
+                                    append("\n\n")
+                                    append(attached.textContent)
+                                }
+                            }
+
+                            val binaryPayload = if (attached != null && attached.isBinaryFile && !attached.binaryBase64.isNullOrBlank()) {
+                                ChatAttachmentPayload(
+                                    filename = attached.displayName,
+                                    mimeType = attached.mimeType,
+                                    base64Data = attached.binaryBase64,
+                                    isImage = false
+                                )
+                            } else null
+
+                            apiMessages.add(
+                                ChatMessage(
+                                    role = "user",
+                                    content = finalUserText,
+                                    imageBase64 = if (attached?.isImage == true) attached.imageBase64 else null,
+                                    imageMimeType = if (attached?.isImage == true) attached.mimeType else null,
+                                    binaryAttachment = binaryPayload
+                                )
+                            )
+
+                            val started = app.chatTaskManager.startTask(
+                                sessionId = sessionId,
+                                providerId = spec.id,
+                                providerName = spec.name,
+                                modelId = activeModel,
+                                displayUserText = displayContent,
+                                attachmentSummary = attached?.let {
+                                    "${it.displayName} (${FileExportHelper.formatBytes(it.sizeBytes)})"
+                                }.orEmpty(),
+                                apiMessages = apiMessages
+                            )
+                            if (!started) {
+                                Toast.makeText(
+                                    context,
+                                    "This model is busy in another chat — pick another model.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = ZenIcons.Send,
+                        contentDescription = "Send",
+                        tint = if (canSend) ZenColors.VoidBlack else ZenColors.TextTertiary,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }
@@ -939,6 +975,7 @@ fun ChatScreen(
             app = app,
             provider = prov,
             selectedModelId = currentSel,
+            busyModelKeys = busyModelKeysOther,
             onSelectModel = { modelId ->
                 app.appPrefs.setActiveSelection(prov.id, modelId)
             },
@@ -946,13 +983,14 @@ fun ChatScreen(
         )
     }
 
-    // Flagship ModalBottomSheet for Chat History
+    // Modern ModalBottomSheet Chat History (with Live Running Badges + Rename + Delete!)
     if (showHistorySheet) {
         val dateFmt = remember { SimpleDateFormat("dd MMM • HH:mm", Locale.getDefault()) }
         ModalBottomSheet(
             onDismissRequest = { showHistorySheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = ZenColors.SurfaceSheet,
+            contentColor = ZenColors.TextPrimary,
             shape = RoundedCornerShape(topStart = ConcentricTokens.SheetRadius, topEnd = ConcentricTokens.SheetRadius),
             dragHandle = {
                 Box(
@@ -980,18 +1018,23 @@ fun ChatScreen(
                 ) {
                     Column {
                         Text("Chat History", style = ZenType.SectionTitle)
-                        Text("${savedSessions.size} saved conversations", style = ZenType.MicroLabel)
+                        if (activeTasks.isNotEmpty()) {
+                            Text(
+                                text = "${activeTasks.size} chat${if (activeTasks.size > 1) "s" else ""} running in background",
+                                style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                             .background(ZenColors.AccentMintContainer)
-                            .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.4f), RoundedCornerShape(ConcentricTokens.ChipRadius))
+                            .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(ConcentricTokens.ChipRadius))
                             .tactilePress(confirmHaptic = true) {
                                 startNewChat()
                                 showHistorySheet = false
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
                     ) {
                         Text(
                             text = "+ New Chat",
@@ -1011,7 +1054,7 @@ fun ChatScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            "No saved conversations yet. Send a prompt and your history appears here automatically.",
+                            "No saved conversations yet. Start chatting and your history will appear here.",
                             style = ZenType.Body
                         )
                     }
@@ -1019,50 +1062,98 @@ fun ChatScreen(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 380.dp),
+                            .heightIn(max = 420.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(savedSessions, key = { it.id }) { sess ->
                             val isCurrent = sess.id == sessionId
+                            val runningTask = activeTasks[sess.id]
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
                                     .background(
-                                        if (isCurrent) ZenColors.AccentMintContainer else ZenColors.SurfaceLowest
+                                        when {
+                                            runningTask != null -> ZenColors.AccentAmberContainer
+                                            isCurrent -> ZenColors.AccentMintContainer
+                                            else -> ZenColors.SurfaceLowest
+                                        }
                                     )
                                     .border(
                                         1.dp,
-                                        if (isCurrent) ZenColors.AccentMint.copy(alpha = 0.5f) else ZenColors.HairlineMid,
+                                        when {
+                                            runningTask != null -> ZenColors.AccentAmber.copy(alpha = 0.55f)
+                                            isCurrent -> ZenColors.AccentMint.copy(alpha = 0.5f)
+                                            else -> ZenColors.HairlineMid
+                                        },
                                         RoundedCornerShape(ConcentricTokens.HeroInnerRadius)
                                     )
                                     .tactilePress { loadSession(sess) }
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
                                     Text(
                                         text = sess.title,
                                         style = ZenType.CardTitle.copy(
-                                            color = if (isCurrent) ZenColors.AccentMint else ZenColors.TextPrimary
+                                            color = when {
+                                                runningTask != null -> ZenColors.AccentAmber
+                                                isCurrent -> ZenColors.AccentMint
+                                                else -> ZenColors.TextPrimary
+                                            }
                                         ),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${sess.messages.size} msgs • ${dateFmt.format(Date(sess.updatedAtMs))}",
-                                        style = ZenType.MicroLabel.copy(color = ZenColors.TextTertiary)
+                                        text = if (runningTask != null) {
+                                            "● ${runningTask.status} (${runningTask.providerName} • ${runningTask.modelId.substringAfterLast('/')})"
+                                        } else {
+                                            "${sess.messages.size} msgs • ${dateFmt.format(Date(sess.updatedAtMs))}"
+                                        },
+                                        style = ZenType.MicroLabel.copy(
+                                            color = if (runningTask != null) ZenColors.AccentAmber else ZenColors.TextTertiary
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
+
+                                // Rename Chat Pencil Button
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ZenColors.SurfaceCardHigh)
+                                        .tactilePress { renamingSession = sess },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = ZenIcons.Edit,
+                                        contentDescription = "Rename Chat",
+                                        tint = ZenColors.AccentBlue,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+
+                                // Delete Chat Button (also stops background task if running)
                                 Box(
                                     modifier = Modifier
                                         .size(34.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(ZenColors.AccentCoralContainer)
                                         .tactilePress {
+                                            if (app.chatTaskManager.isSessionRunning(sess.id)) {
+                                                app.chatTaskManager.stopTask(sess.id)
+                                            }
                                             app.chatHistoryStore.deleteSession(sess.id)
-                                            if (sess.id == sessionId) startNewChat()
+                                            if (sess.id == sessionId) {
+                                                sessionId = UUID.randomUUID().toString()
+                                            }
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -1070,7 +1161,7 @@ fun ChatScreen(
                                         imageVector = ZenIcons.Trash,
                                         contentDescription = "Delete Chat",
                                         tint = ZenColors.AccentCoral,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 }
                             }
@@ -1079,6 +1170,58 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    // Rename Chat Dialog
+    renamingSession?.let { target ->
+        var titleInput by remember(target.id) { mutableStateOf(target.title) }
+        AlertDialog(
+            onDismissRequest = { renamingSession = null },
+            containerColor = ZenColors.SurfaceCardHigh,
+            title = { Text("Rename Chat", style = ZenType.SectionTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Give this conversation a clear title so you can jump right back into it later.",
+                        style = ZenType.Body
+                    )
+                    OutlinedTextField(
+                        value = titleInput,
+                        onValueChange = { titleInput = it },
+                        label = { Text("Chat Title") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(ConcentricTokens.InnerCardRadius),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ZenColors.AccentMint,
+                            unfocusedBorderColor = ZenColors.HairlineMid,
+                            focusedTextColor = ZenColors.TextPrimary,
+                            unfocusedTextColor = ZenColors.TextPrimary,
+                            cursorColor = ZenColors.AccentMint,
+                            focusedContainerColor = ZenColors.SurfaceLowest,
+                            unfocusedContainerColor = ZenColors.SurfaceLowest
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = titleInput.trim().isNotEmpty(),
+                    onClick = {
+                        app.chatHistoryStore.renameSession(target.id, titleInput)
+                        Toast.makeText(context, "Chat renamed", Toast.LENGTH_SHORT).show()
+                        renamingSession = null
+                    }
+                ) {
+                    Text("Save", color = ZenColors.AccentMint)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingSession = null }) {
+                    Text("Cancel", color = ZenColors.TextSecondary)
+                }
+            }
+        )
     }
 }
 
@@ -1109,12 +1252,12 @@ private fun AssistantFullWidthMessage(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
-                        .background(ZenColors.SurfaceCard)
+                        .background(Color(0xFF13161E))
                         .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .tactilePress { showThinking = !showThinking }
-                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Icon(
                         imageVector = ZenIcons.Spark,
@@ -1144,9 +1287,9 @@ private fun AssistantFullWidthMessage(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(ZenColors.SurfaceLowest)
-                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0D0F14))
+                            .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(12.dp))
                             .padding(12.dp)
                     )
                 }
@@ -1155,32 +1298,10 @@ private fun AssistantFullWidthMessage(
 
         if (cleaned.answer.isBlank()) {
             if (bubble.meta == "Routing..." || bubble.meta == "Thinking...") {
-                val pulse = rememberInfiniteTransition(label = "streamPulse")
-                val dotAlpha by pulse.animateFloat(
-                    initialValue = 0.35f,
-                    targetValue = 1f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(650),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "pulseAlpha"
+                Text(
+                    text = bubble.meta,
+                    style = ZenType.Body.copy(color = ZenColors.TextTertiary)
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .graphicsLayer { alpha = dotAlpha }
-                            .clip(CircleShape)
-                            .background(ZenColors.AccentMint)
-                    )
-                    Text(
-                        text = bubble.meta,
-                        style = ZenType.Body.copy(color = ZenColors.TextSecondary)
-                    )
-                }
             }
         } else {
             SelectionContainer {
@@ -1215,7 +1336,7 @@ private fun AssistantFullWidthMessage(
                     .background(ZenColors.AccentMintContainer)
                     .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                     .tactilePress(confirmHaptic = true) { onDownloadZip(parsed.files) }
-                    .padding(vertical = 11.dp),
+                    .padding(vertical = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -1285,7 +1406,7 @@ private fun DownloadableFileCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(ZenColors.SurfaceCard)
+            .background(Color(0xFF0E1016))
             .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(16.dp))
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1311,8 +1432,8 @@ private fun DownloadableFileCard(
                 if (!file.isImage) {
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(9.dp))
                             .background(ZenColors.SurfaceCardHigh)
                             .tactilePress(onClick = onCopy),
                         contentAlignment = Alignment.Center
@@ -1322,8 +1443,8 @@ private fun DownloadableFileCard(
                 }
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(9.dp))
                         .background(ZenColors.SurfaceCardHigh)
                         .tactilePress(onClick = onShare),
                     contentAlignment = Alignment.Center
@@ -1332,10 +1453,10 @@ private fun DownloadableFileCard(
                 }
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(9.dp))
                         .background(ZenColors.AccentMint)
                         .tactilePress(confirmHaptic = true, onClick = onDownload)
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
