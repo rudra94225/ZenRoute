@@ -64,7 +64,8 @@ fun ModelPickerDialog(
     provider: ProviderSpec,
     selectedModelId: String,
     onSelectModel: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    busyModelKeys: Set<String> = emptySet()
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -271,6 +272,7 @@ fun ModelPickerDialog(
                 ) {
                     items(filtered, key = { it }) { modelId ->
                         val isBlocked = app.appPrefs.isModelBlocked(provider.id, modelId)
+                        val isBusy = "${provider.id}::$modelId" in busyModelKeys
                         val isSelected = modelId == selectedModelId && !isBlocked
                         val isFav = !isBlocked && settings.favorites.any {
                             it.providerId == provider.id && it.modelId == modelId
@@ -283,6 +285,7 @@ fun ModelPickerDialog(
                                 .background(
                                     when {
                                         isBlocked -> ZenColors.AccentCoralContainer
+                                        isBusy -> ZenColors.AccentAmberContainer
                                         isSelected -> ZenColors.AccentMintContainer
                                         else -> ZenColors.SurfaceLowest
                                     }
@@ -291,12 +294,13 @@ fun ModelPickerDialog(
                                     width = 1.dp,
                                     color = when {
                                         isBlocked -> ZenColors.AccentCoral.copy(alpha = 0.35f)
+                                        isBusy -> ZenColors.AccentAmber.copy(alpha = 0.55f)
                                         isSelected -> ZenColors.AccentMint.copy(alpha = 0.55f)
                                         else -> ZenColors.HairlineMid
                                     },
                                     shape = RoundedCornerShape(ConcentricTokens.HeroInnerRadius)
                                 )
-                                .tactilePress(enabled = !isBlocked, confirmHaptic = true) {
+                                .tactilePress(enabled = !isBlocked && !isBusy, confirmHaptic = true) {
                                     onSelectModel(modelId)
                                     onDismiss()
                                 }
@@ -322,6 +326,11 @@ fun ModelPickerDialog(
                                     Text(
                                         text = "BLOCKED — skipped in failover",
                                         style = ZenType.MicroLabel.copy(color = ZenColors.AccentCoral)
+                                    )
+                                } else if (isBusy) {
+                                    Text(
+                                        text = "RUNNING IN ANOTHER CHAT — pick another model",
+                                        style = ZenType.MicroLabel.copy(color = ZenColors.AccentAmber)
                                     )
                                 } else if (isSelected) {
                                     Text(
