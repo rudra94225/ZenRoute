@@ -8,10 +8,10 @@ plugins {
 
 val propVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull()
     ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
-    ?: 3
+    ?: 4
 val propVersionName = (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() }
     ?: System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
-    ?: "1.2.0"
+    ?: "1.3.0"
 
 android {
     namespace = "com.zenroute.router"
