@@ -2,6 +2,7 @@ package com.zenroute.router.ui.screens
 
 import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,10 +23,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -32,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,10 +47,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.zenroute.router.BuildConfig
 import com.zenroute.router.ZenRouteApp
 import com.zenroute.router.core.AppPrefs
+import com.zenroute.router.core.AppUpdater
+import com.zenroute.router.core.DownloadProgress
 import com.zenroute.router.core.FavoriteToggleResult
+import com.zenroute.router.core.FileExportHelper
 import com.zenroute.router.core.ProviderSpec
+import com.zenroute.router.core.ReleaseInfo
+import com.zenroute.router.core.UpdateCheckResult
 import com.zenroute.router.service.ProxyForegroundService
 import com.zenroute.router.ui.components.ExpressiveSurface
 import com.zenroute.router.ui.components.ModelPickerDialog
@@ -57,7 +70,12 @@ import com.zenroute.router.ui.theme.ZenMotion
 import com.zenroute.router.ui.theme.ZenType
 import com.zenroute.router.ui.theme.staggeredEntrance
 import com.zenroute.router.ui.theme.tactilePress
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
 
 @Composable
 fun DashboardScreen(
@@ -65,12 +83,22 @@ fun DashboardScreen(
     onGoToProviders: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val settings by app.appPrefs.settings.collectAsState()
     val snap by app.routerEngine.snapshot.collectAsState()
     val providerStates by app.cooldownManager.states.collectAsState()
     val tier = LocalGraphicsTier.current
 
     var pickerProvider by remember { mutableStateOf<ProviderSpec?>(null) }
+
+    // In-App Updater state
+    var showRepoEdit by remember { mutableStateOf(false) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateStatusText by remember { mutableStateOf("v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})") }
+    var availableRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var downloadProgress by remember { mutableStateOf<DownloadProgress?>(null) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -88,12 +116,17 @@ fun DashboardScreen(
     val activeState = connectedStates.firstOrNull { it.spec.id == settings.selectedProviderId }
         ?: connectedStates.firstOrNull()
     val activeModel = if (activeState != null) {
-        settings.selectedModelId.takeIf { it.isNotBlank() && it in activeState.availableModels }
-            ?: activeState.availableModels.firstOrNull().orEmpty()
+        val allowedModels = activeState.availableModels.filterNot {
+            app.appPrefs.isModelBlocked(activeState.spec.id, it)
+        }
+        settings.selectedModelId.takeIf { it.isNotBlank() && it in allowedModels }
+            ?: allowedModels.firstOrNull().orEmpty()
     } else ""
 
     val connectedIds = connectedStates.map { it.spec.id }.toSet()
-    val validFavorites = settings.favorites.filter { it.providerId in connectedIds }
+    val validFavorites = settings.favorites.filter {
+        it.providerId in connectedIds && !app.appPrefs.isModelBlocked(it.providerId, it.modelId)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -227,7 +260,7 @@ fun DashboardScreen(
             }
         }
 
-        // Favorites Quick-Switch Strip (Across All Providers, Max 2 per Provider)
+        // Favorites Quick-Switch Strip
         if (validFavorites.isNotEmpty()) {
             item {
                 ExpressiveSurface(
@@ -297,7 +330,7 @@ fun DashboardScreen(
             }
         }
 
-        // Direct Provider & Model Selector Card (Replaced Auto-Fast/Smart/Code)
+        // Direct Provider & Model Selector Card
         item {
             ExpressiveSurface(
                 modifier = Modifier
@@ -324,7 +357,6 @@ fun DashboardScreen(
                             style = ZenType.Body
                         )
                     } else {
-                        // Horizontal Provider Switcher Pills
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -349,8 +381,10 @@ fun DashboardScreen(
                                             shape = RoundedCornerShape(ConcentricTokens.ChipRadius)
                                         )
                                         .tactilePress {
-                                            val firstModel = st.availableModels.firstOrNull().orEmpty()
-                                            app.appPrefs.setActiveSelection(st.spec.id, firstModel)
+                                            val firstAllowed = st.availableModels.firstOrNull {
+                                                !app.appPrefs.isModelBlocked(st.spec.id, it)
+                                            }.orEmpty()
+                                            app.appPrefs.setActiveSelection(st.spec.id, firstAllowed)
                                         }
                                         .padding(horizontal = 13.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -372,7 +406,6 @@ fun DashboardScreen(
                             }
                         }
 
-                        // Active Model Selector Row
                         if (activeState != null) {
                             val isFav = activeModel.isNotBlank() &&
                                 app.appPrefs.isFavorite(activeState.spec.id, activeModel)
@@ -394,7 +427,7 @@ fun DashboardScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "SELECTED MODEL (${activeState.availableModels.size} LIVE)",
+                                        text = "SELECTED MODEL (${activeState.availableModels.size} LIVE • TAP TO PICK / BLOCK)",
                                         style = ZenType.MicroLabel
                                     )
                                     Text(
@@ -434,7 +467,6 @@ fun DashboardScreen(
                                 )
                             }
 
-                            // Auto-Failover toggle
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -443,7 +475,7 @@ fun DashboardScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Auto-Failover on 429 Limit", style = ZenType.CardTitle)
                                     Text(
-                                        "If this model hits a limit, fall back to Favorites then other keys.",
+                                        "Falls back to Favorites & healthy keys — strictly skipping blocked models.",
                                         style = ZenType.Body
                                     )
                                 }
@@ -515,12 +547,212 @@ fun DashboardScreen(
             }
         }
 
+        // In-App GitHub Release Updater Card
+        item {
+            ExpressiveSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .staggeredEntrance(6),
+                accentGlow = if (availableRelease != null) ZenColors.AccentMint else null
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("IN-APP UPDATER", style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint))
+                            Text(updateStatusText, style = ZenType.CardTitle)
+                        }
+                        Text(
+                            text = "Set Repo",
+                            style = ZenType.MicroLabel.copy(color = ZenColors.AccentBlue),
+                            modifier = Modifier
+                                .tactilePress { showRepoEdit = true }
+                                .padding(6.dp)
+                        )
+                    }
+
+                    Text(
+                        text = "GitHub: ${settings.updateRepo.ifBlank { "Not set" }}",
+                        style = ZenType.MonoBadge
+                    )
+
+                    availableRelease?.let { rel ->
+                        Text(
+                            text = "${rel.title} (${FileExportHelper.formatBytes(rel.sizeBytes.toInt())})\n${rel.notes.take(180)}",
+                            style = ZenType.Body
+                        )
+                    }
+
+                    // Live High-Speed Download Progress Bar
+                    downloadProgress?.let { prog ->
+                        val frac by animateFloatAsState(
+                            targetValue = prog.fraction.coerceIn(0f, 1f),
+                            animationSpec = ZenMotion.settleSpring(),
+                            label = "dlBar"
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                    .background(ZenColors.SurfaceLowest)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(if (prog.totalBytes > 0L) frac else 0.45f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                        .background(ZenColors.AccentMint)
+                                )
+                            }
+                            val pct = if (prog.totalBytes > 0L) "${(prog.fraction * 100).toInt()}%" else "..."
+                            val speedMb = String.format("%.2f MB/s", prog.speedBytesPerSec / (1024.0 * 1024.0))
+                            Text(
+                                text = "$pct • ${FileExportHelper.formatBytes(prog.downloadedBytes.toInt())} / ${FileExportHelper.formatBytes(prog.totalBytes.toInt())} • $speedMb",
+                                style = ZenType.MonoBadge.copy(color = ZenColors.AccentMint)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val isDownloading = downloadJob?.isActive == true
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                .background(ZenColors.SurfaceCardHigh)
+                                .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                .tactilePress(enabled = !isCheckingUpdate && !isDownloading) {
+                                    scope.launch {
+                                        isCheckingUpdate = true
+                                        updateStatusText = "Checking GitHub Releases..."
+                                        downloadedApkFile = null
+                                        when (val res = AppUpdater.checkForUpdate(settings.updateRepo, BuildConfig.VERSION_NAME)) {
+                                            is UpdateCheckResult.UpdateAvailable -> {
+                                                availableRelease = res.release
+                                                updateStatusText = "Update available: ${res.release.tagName}"
+                                            }
+                                            is UpdateCheckResult.UpToDate -> {
+                                                availableRelease = null
+                                                updateStatusText = "Up to date (v${res.currentVersion}) ✓"
+                                            }
+                                            is UpdateCheckResult.Error -> {
+                                                availableRelease = null
+                                                updateStatusText = res.message
+                                            }
+                                        }
+                                        isCheckingUpdate = false
+                                    }
+                                }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (isCheckingUpdate) "Checking..." else "Check Updates",
+                                style = ZenType.MicroLabel.copy(color = ZenColors.TextPrimary)
+                            )
+                        }
+
+                        if (isDownloading) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .background(ZenColors.AccentCoral.copy(alpha = 0.2f))
+                                    .border(1.dp, ZenColors.AccentCoral, RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .tactilePress {
+                                        downloadJob?.cancel()
+                                        downloadJob = null
+                                        downloadProgress = null
+                                        updateStatusText = "Download cancelled"
+                                    }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("Cancel", style = ZenType.MicroLabel.copy(color = ZenColors.AccentCoral))
+                            }
+                        } else if (downloadedApkFile != null) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .background(ZenColors.AccentMint)
+                                    .tactilePress(confirmHaptic = true) {
+                                        val ok = AppUpdater.installApk(context, downloadedApkFile!!)
+                                        if (!ok) {
+                                            Toast.makeText(
+                                                context,
+                                                "Allow 'Install unknown apps' for ZenRoute, then tap Install again.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("Install Now", style = ZenType.MicroLabel.copy(color = ZenColors.VoidBlack))
+                            }
+                        } else if (availableRelease != null) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(ConcentricTokens.InnerCardRadius))
+                                    .background(ZenColors.AccentMint)
+                                    .tactilePress(confirmHaptic = true) {
+                                        val rel = availableRelease ?: return@tactilePress
+                                        downloadJob = scope.launch {
+                                            updateStatusText = "Downloading ${rel.tagName}..."
+                                            val result = AppUpdater.downloadApk(context, rel) { prog ->
+                                                scope.launch(Dispatchers.Main.immediate) {
+                                                    downloadProgress = prog
+                                                }
+                                            }
+                                            downloadProgress = null
+                                            result.fold(
+                                                onSuccess = { apkFile ->
+                                                    downloadedApkFile = apkFile
+                                                    updateStatusText = "Ready to install ${rel.tagName}"
+                                                    val ok = AppUpdater.installApk(context, apkFile)
+                                                    if (!ok) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Enable 'Install unknown apps' for ZenRoute, then tap Install Now.",
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                    }
+                                                },
+                                                onFailure = { err ->
+                                                    if (err !is CancellationException) {
+                                                        updateStatusText = err.message ?: "Download failed"
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("Download & Install", style = ZenType.MicroLabel.copy(color = ZenColors.VoidBlack))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Live Provider Health Strip
         item {
             ExpressiveSurface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .staggeredEntrance(6)
+                    .staggeredEntrance(7)
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
@@ -559,7 +791,7 @@ fun DashboardScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(text = state.spec.name, style = ZenType.CardTitle)
                                     Text(
-                                        text = state.lastError ?: "${state.availableModels.size} models synced • tap to choose",
+                                        text = state.lastError ?: "${state.availableModels.size} models synced • tap to pick/block",
                                         style = ZenType.Body,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
@@ -589,6 +821,50 @@ fun DashboardScreen(
                 app.appPrefs.setActiveSelection(prov.id, modelId)
             },
             onDismiss = { pickerProvider = null }
+        )
+    }
+
+    if (showRepoEdit) {
+        var repoInput by remember { mutableStateOf(settings.updateRepo) }
+        AlertDialog(
+            onDismissRequest = { showRepoEdit = false },
+            containerColor = ZenColors.SurfaceCardHigh,
+            title = { Text("GitHub Update Repository", style = ZenType.SectionTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Enter your GitHub repository in owner/repo format so ZenRoute fetches signed APKs from your GitHub Releases.",
+                        style = ZenType.Body
+                    )
+                    OutlinedTextField(
+                        value = repoInput,
+                        onValueChange = { repoInput = it },
+                        label = { Text("owner/repo") },
+                        placeholder = { Text("rudra94225/ZenRoute") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ZenColors.AccentMint,
+                            unfocusedBorderColor = ZenColors.HairlineMid,
+                            focusedTextColor = ZenColors.TextPrimary,
+                            unfocusedTextColor = ZenColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    app.appPrefs.setUpdateRepo(repoInput)
+                    showRepoEdit = false
+                }) {
+                    Text("Save", color = ZenColors.AccentMint)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRepoEdit = false }) {
+                    Text("Cancel", color = ZenColors.TextSecondary)
+                }
+            }
         )
     }
 }
