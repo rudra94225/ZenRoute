@@ -6,6 +6,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val propVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull()
+    ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
+    ?: 3
+val propVersionName = (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() }
+    ?: System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+    ?: "1.2.0"
+
 android {
     namespace = "com.zenroute.router"
     compileSdk = 35
@@ -14,8 +21,8 @@ android {
         applicationId = "com.zenroute.router"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = propVersionCode
+        versionName = propVersionName
 
         vectorDrawables {
             useSupportLibrary = true
@@ -47,10 +54,13 @@ android {
             signingConfig = if (hasSigning) {
                 signingConfigs.getByName("release")
             } else {
+                println("WARNING: Release keystore not found; falling back to debug signing.")
                 signingConfigs.getByName("debug")
             }
         }
         debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
             isMinifyEnabled = false
         }
     }
