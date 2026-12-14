@@ -230,6 +230,115 @@ object ZenIcons {
         }
     }
 
+    val Stop: ImageVector by lazy {
+        strokeIcon("Stop") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(7.5f, 7.5f)
+                lineTo(16.5f, 7.5f)
+                lineTo(16.5f, 16.5f)
+                lineTo(7.5f, 16.5f)
+                close()
+            }
+        }
+    }
+
+    val Block: ImageVector by lazy {
+        strokeIcon("Block") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(20.5f, 12f)
+                arcToRelative(8.5f, 8.5f, 0f, true, false, -17f, 0f)
+                arcToRelative(8.5f, 8.5f, 0f, true, false, 17f, 0f)
+                moveTo(6.2f, 6.2f)
+                lineTo(17.8f, 17.8f)
+            }
+        }
+    }
+
+    val History: ImageVector by lazy {
+        strokeIcon("History") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 7f)
+                lineTo(12f, 12f)
+                lineTo(15.5f, 14f)
+                moveTo(4f, 12f)
+                arcToRelative(8f, 8f, 0f, true, true, 2.3f, 5.7f)
+                moveTo(4f, 7.5f)
+                lineTo(4f, 12f)
+                lineTo(8.5f, 12f)
+            }
+        }
+    }
+
+    val Attach: ImageVector by lazy {
+        strokeIcon("Attach") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(16.5f, 7.5f)
+                lineTo(9.2f, 14.8f)
+                arcToRelative(2.2f, 2.2f, 0f, false, false, 3.1f, 3.1f)
+                lineTo(19f, 11.2f)
+                arcToRelative(4.2f, 4.2f, 0f, false, false, -5.9f, -5.9f)
+                lineTo(6.3f, 12.1f)
+                arcToRelative(6f, 6f, 0f, false, false, 8.5f, 8.5f)
+                lineTo(20f, 15.4f)
+            }
+        }
+    }
+
+    val Download: ImageVector by lazy {
+        strokeIcon("Download") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 4f)
+                lineTo(12f, 15f)
+                moveTo(7.5f, 10.8f)
+                lineTo(12f, 15.3f)
+                lineTo(16.5f, 10.8f)
+                moveTo(5f, 19.5f)
+                lineTo(19f, 19.5f)
+            }
+        }
+    }
+
+    val Share: ImageVector by lazy {
+        strokeIcon("Share") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 15f)
+                lineTo(12f, 4f)
+                moveTo(8f, 8f)
+                lineTo(12f, 4f)
+                lineTo(16f, 8f)
+                moveTo(5f, 14f)
+                lineTo(5f, 19f)
+                lineTo(19f, 19f)
+                lineTo(19f, 14f)
+            }
+        }
+    }
+
     val Trash: ImageVector by lazy {
         strokeIcon("Trash") {
             path(
@@ -296,9 +405,7 @@ object ZenIcons {
 
     val StarFilled: ImageVector by lazy {
         strokeIcon("StarFilled") {
-            path(
-                fill = SolidColor(Color.White)
-            ) {
+            path(fill = SolidColor(Color.White)) {
                 moveTo(12f, 3.2f)
                 lineTo(14.7f, 8.7f)
                 lineTo(20.8f, 9.6f)
