@@ -12,8 +12,10 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.core.content.FileProvider
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.URLDecoder
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -42,17 +44,21 @@ data class PickedAttachment(
     val displayName: String,
     val mimeType: String,
     val isImage: Boolean,
+    val isBinaryFile: Boolean = false,
     val textContent: String? = null,
     val imageBase64: String? = null,
-    val sizeBytes: Int = 0
+    val binaryBase64: String? = null,
+    val sizeBytes: Long = 0L
 )
+
+sealed class AttachmentReadResult {
+    data class Success(val attachment: PickedAttachment) : AttachmentReadResult()
+    data class Error(val message: String) : AttachmentReadResult()
+}
 
 object ChatFileParser {
 
-    // Matches fenced code blocks like ```python:basic_classes.py\n...\n``` or ```python\n...\n```
     private val CODE_FENCE_REGEX = Regex("```([a-zA-Z0-9_./+\\-:]*)\\s*\\n([\\s\\S]*?)```")
-
-    // Matches Markdown data: links like [Download foo.txt](data:text/plain;charset=utf-8,...) or images ![img](data:image/png;base64,...)
     private val DATA_LINK_REGEX = Regex("(!?)\\[([^\\]]{1,120})]\\((data:([^;,\\s)]+)(?:;([^,\\s)]+))?,([^\\s)]+))\\)")
 
     private val LANG_TO_EXT = mapOf(
@@ -79,7 +85,6 @@ object ChatFileParser {
         val matches = ArrayList<SpanMatch>()
         var fileCounter = 1
 
-        // 1. Extract data: URL links & inline Base64 images (cleans ugly %20%63... dumps!)
         DATA_LINK_REGEX.findAll(rawContent).forEach { m ->
             val isBang = m.groupValues[1] == "!"
             val label = m.groupValues[2].trim()
@@ -114,7 +119,6 @@ object ChatFileParser {
             }
         }
 
-        // 2. Extract fenced code blocks (only when not overlapping a data: match)
         CODE_FENCE_REGEX.findAll(rawContent).forEach { m ->
             val start = m.range.first
             val end = m.range.last + 1
@@ -171,7 +175,6 @@ object ChatFileParser {
             if (isBase64) {
                 Base64.decode(payload, Base64.DEFAULT)
             } else {
-                // Replace literal + safely so URLDecoder doesn't corrupt code like a+b
                 val safe = payload.replace("+", "%2B")
                 URLDecoder.decode(safe, "UTF-8").toByteArray(Charsets.UTF_8)
             }
@@ -181,7 +184,6 @@ object ChatFileParser {
     }
 
     private fun resolveCodeBlockFilename(header: String, body: String, idx: Int): Pair<String, String> {
-        // Format: python:my_script.py or my_script.py
         if (header.contains(':')) {
             val langPart = header.substringBefore(':').lowercase()
             val namePart = header.substringAfter(':').trim()
@@ -194,7 +196,6 @@ object ChatFileParser {
             val clean = sanitizeFilename(header, ext, "file_$idx.$ext")
             return clean to ext
         }
-        // Check first comment line for a filename hint like `# basic_python_classes.py`
         val firstLine = body.lineSequence().firstOrNull()?.trim().orEmpty()
         val hintMatch = Regex("(?:^#|^//|^<!--)\\s*([a-zA-Z0-9_\\-]+\\.[a-zA-Z0-9]{1,6})").find(firstLine)
         val langExt = LANG_TO_EXT[header.lowercase()] ?: "txt"
@@ -220,9 +221,11 @@ object ChatFileParser {
         "csv" -> "text/csv"
         "xml" -> "application/xml"
         "zip" -> "application/zip"
+        "pdf" -> "application/pdf"
         "png" -> "image/png"
         "jpg", "jpeg" -> "image/jpeg"
         "webp" -> "image/webp"
+        "gif" -> "image/gif"
         else -> "text/plain"
     }
 
@@ -230,6 +233,8 @@ object ChatFileParser {
         mime.contains("png") -> "png"
         mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
         mime.contains("webp") -> "webp"
+        mime.contains("gif") -> "gif"
+        mime.contains("pdf") -> "pdf"
         mime.contains("zip") -> "zip"
         mime.contains("markdown") -> "md"
         mime.contains("json") -> "json"
@@ -242,10 +247,20 @@ object ChatFileParser {
 
 object FileExportHelper {
 
-    /**
-     * Saves bytes directly into public Downloads/ZenRoute/ using MediaStore on Android 10+
-     * (no storage permission prompt needed!).
-     */
+    // Full 52 MB limit (comfortably above the 50 MB minimum requirement) with ZERO artificial text truncation
+    const val MAX_ATTACHMENT_BYTES: Long = 52L * 1024L * 1024L
+
+    private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif")
+    private val OFFICE_ZIP_EXTENSIONS = setOf("docx", "xlsx", "pptx")
+    private val TEXT_EXTENSIONS = setOf(
+        "txt", "md", "markdown", "py", "kt", "kts", "java", "js", "jsx", "ts", "tsx",
+        "html", "htm", "css", "scss", "xml", "json", "jsonl", "csv", "tsv", "sql",
+        "yml", "yaml", "toml", "ini", "cfg", "conf", "properties", "pro", "gradle",
+        "sh", "bash", "zsh", "bat", "ps1", "c", "h", "cpp", "hpp", "cc", "cs", "go",
+        "rs", "rb", "php", "swift", "dart", "r", "lua", "pl", "tex", "log", "env",
+        "gitignore", "dockerfile", "makefile", "svg", "rtf"
+    )
+
     fun saveToDownloads(
         context: Context,
         filename: String,
@@ -319,94 +334,263 @@ object FileExportHelper {
         }
     }
 
-    /**
-     * Reads a user-picked file (.txt, .md, .py, .java, .kt, .json, .csv, .zip, or image) to attach to chat.
-     */
     fun readPickedAttachment(context: Context, uri: Uri): PickedAttachment? {
-        return runCatching {
+        return when (val res = readPickedAttachmentDetailed(context, uri)) {
+            is AttachmentReadResult.Success -> res.attachment
+            is AttachmentReadResult.Error -> null
+        }
+    }
+
+    /**
+     * Reads ANY file format (.txt, .md, code, .zip, .docx/.xlsx/.pptx, .png/.jpg/.webp, .pdf, audio, etc.)
+     * up to 52 MB completely with ZERO artificial text truncation.
+     */
+    fun readPickedAttachmentDetailed(context: Context, uri: Uri): AttachmentReadResult {
+        return try {
             val resolver = context.contentResolver
-            val mime = resolver.getType(uri) ?: "application/octet-stream"
+            var mime = resolver.getType(uri) ?: "application/octet-stream"
             var displayName = "attachment"
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            var reportedSize = -1L
+
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) displayName = c.getString(idx) ?: displayName
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) displayName = c.getString(nameIdx) ?: displayName
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) reportedSize = c.getLong(sizeIdx)
                 }
             }
 
-            val lowerName = displayName.lowercase()
-            val isImage = mime.startsWith("image/") ||
-                lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
-                lowerName.endsWith(".jpeg") || lowerName.endsWith(".webp")
-
-            if (isImage) {
-                val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-                // Downscale huge photos to max 1024px JPEG so free APIs accept them fast
-                val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                val encodedBytes = if (bmp != null) {
-                    val maxDim = 1024
-                    val scaled = if (bmp.width > maxDim || bmp.height > maxDim) {
-                        val ratio = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
-                        Bitmap.createScaledBitmap(
-                            bmp,
-                            (bmp.width * ratio).toInt().coerceAtLeast(1),
-                            (bmp.height * ratio).toInt().coerceAtLeast(1),
-                            true
-                        )
-                    } else bmp
-                    val out = ByteArrayOutputStream()
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
-                    out.toByteArray()
-                } else rawBytes
-                val b64 = Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
-                return PickedAttachment(
-                    displayName = displayName,
-                    mimeType = "image/jpeg",
-                    isImage = true,
-                    imageBase64 = b64,
-                    sizeBytes = encodedBytes.size
+            if (reportedSize > MAX_ATTACHMENT_BYTES) {
+                return AttachmentReadResult.Error(
+                    "File is ${formatBytes(reportedSize)} — max supported attachment size is 50 MB."
                 )
             }
 
-            if (mime == "application/zip" || lowerName.endsWith(".zip")) {
+            val ext = displayName.substringAfterLast('.', "").lowercase()
+            if (mime == "application/octet-stream" && ext.isNotBlank()) {
+                mime = ChatFileParser.mimeFromExt(ext)
+            }
+
+            val rawBytes = resolver.openInputStream(uri)?.use { stream ->
+                readStreamUpToLimit(stream, MAX_ATTACHMENT_BYTES)
+            } ?: return AttachmentReadResult.Error("Could not open selected file.")
+
+            val sizeLong = rawBytes.size.toLong()
+
+            // 1. Images (.png, .jpg, .jpeg, .webp, .gif, .bmp, .heic) up to 50+ MB
+            val isImage = mime.startsWith("image/") || ext in IMAGE_EXTENSIONS
+            if (isImage) {
+                val (finalBytes, finalMime) = prepareImageBytes(rawBytes, mime, ext)
+                val b64 = Base64.encodeToString(finalBytes, Base64.NO_WRAP)
+                return AttachmentReadResult.Success(
+                    PickedAttachment(
+                        displayName = displayName,
+                        mimeType = finalMime,
+                        isImage = true,
+                        isBinaryFile = false,
+                        imageBase64 = b64,
+                        sizeBytes = sizeLong
+                    )
+                )
+            }
+
+            // 2. Office XML Documents (.docx, .xlsx, .pptx) — extract full readable text cleanly
+            if (ext in OFFICE_ZIP_EXTENSIONS) {
+                val extracted = extractOfficeText(rawBytes, displayName, ext)
+                if (extracted.isNotBlank()) {
+                    return AttachmentReadResult.Success(
+                        PickedAttachment(
+                            displayName = displayName,
+                            mimeType = mime,
+                            isImage = false,
+                            isBinaryFile = false,
+                            textContent = extracted,
+                            sizeBytes = sizeLong
+                        )
+                    )
+                }
+            }
+
+            // 3. ZIP Archives (.zip) — extract ALL readable text/code files inside without 24k truncation
+            if (mime == "application/zip" || ext == "zip") {
                 val sb = StringBuilder()
-                sb.append("[Attached ZIP archive: $displayName]\n")
-                var totalChars = 0
-                resolver.openInputStream(uri)?.use { stream ->
-                    ZipInputStream(stream).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null && totalChars < 24_000) {
-                            if (!entry.isDirectory) {
-                                val text = zis.readBytes().toString(Charsets.UTF_8)
-                                val slice = text.take((24_000 - totalChars).coerceAtLeast(0))
-                                sb.append("\n--- ${entry.name} ---\n").append(slice).append("\n")
-                                totalChars += slice.length
+                sb.append("[Attached ZIP archive: $displayName (${formatBytes(sizeLong)}) — FULL EXTRACTION]\n")
+                var extractedBytes = 0L
+                ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val entryBytes = readStreamUpToLimit(zis, MAX_ATTACHMENT_BYTES - extractedBytes)
+                            extractedBytes += entryBytes.size
+                            val entryExt = entry.name.substringAfterLast('.', "").lowercase()
+                            if (entryExt in TEXT_EXTENSIONS || isLikelyUtf8Text(entryBytes)) {
+                                sb.append("\n================================================\n")
+                                sb.append("FILE: ${entry.name}\n")
+                                sb.append("================================================\n")
+                                sb.append(String(entryBytes, Charsets.UTF_8))
+                                sb.append("\n")
+                            } else {
+                                sb.append("\n[Binary file inside ZIP: ${entry.name} (${formatBytes(entryBytes.size)})]\n")
                             }
-                            entry = zis.nextEntry
                         }
+                        entry = zis.nextEntry
                     }
                 }
-                val content = sb.toString()
-                return PickedAttachment(
-                    displayName = displayName,
-                    mimeType = "application/zip",
-                    isImage = false,
-                    textContent = content,
-                    sizeBytes = content.length
+                return AttachmentReadResult.Success(
+                    PickedAttachment(
+                        displayName = displayName,
+                        mimeType = "application/zip",
+                        isImage = false,
+                        isBinaryFile = false,
+                        textContent = sb.toString(),
+                        sizeBytes = sizeLong
+                    )
                 )
             }
 
-            // Plain text / code / markdown / json / csv / xml
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-            val text = String(bytes, Charsets.UTF_8).take(28_000)
-            PickedAttachment(
-                displayName = displayName,
-                mimeType = mime,
-                isImage = false,
-                textContent = "[Attached file: $displayName]\n```\n$text\n```",
-                sizeBytes = bytes.size
+            // 4. Plain text / code / markdown / json / csv / xml / logs (FULL FILE, ZERO TRUNCATION!)
+            val isTextFile = mime.startsWith("text/") ||
+                mime == "application/json" ||
+                mime == "application/xml" ||
+                mime == "application/javascript" ||
+                ext in TEXT_EXTENSIONS ||
+                isLikelyUtf8Text(rawBytes)
+
+            if (isTextFile) {
+                val fullText = String(rawBytes, Charsets.UTF_8)
+                val fenceLang = if (ext.isNotBlank() && ext.length <= 10) ext else ""
+                val wrapped = "[Attached file: $displayName (${formatBytes(sizeLong)}, ${fullText.length} chars — COMPLETE FILE)]\n```$fenceLang\n$fullText\n```"
+                return AttachmentReadResult.Success(
+                    PickedAttachment(
+                        displayName = displayName,
+                        mimeType = if (mime == "application/octet-stream") "text/plain" else mime,
+                        isImage = false,
+                        isBinaryFile = false,
+                        textContent = wrapped,
+                        sizeBytes = sizeLong
+                    )
+                )
+            }
+
+            // 5. PDF, Audio, Video, or ANY other binary format up to 50+ MB -> Base64 binary payload
+            val b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+            AttachmentReadResult.Success(
+                PickedAttachment(
+                    displayName = displayName,
+                    mimeType = mime,
+                    isImage = false,
+                    isBinaryFile = true,
+                    binaryBase64 = b64,
+                    sizeBytes = sizeLong
+                )
             )
-        }.getOrNull()
+        } catch (oom: OutOfMemoryError) {
+            AttachmentReadResult.Error("Not enough free RAM on device to load this file.")
+        } catch (e: Exception) {
+            AttachmentReadResult.Error(e.message ?: "Could not read selected file.")
+        }
+    }
+
+    private fun readStreamUpToLimit(stream: InputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = stream.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalArgumentException("File exceeds the 50 MB upload limit.")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Preserves original crisp bytes & MIME (e.g. PNG) for images <= 8 MB.
+     * For massive 8 MB–52 MB images, scales cleanly to max 4096px so APIs and RAM stay happy.
+     */
+    private fun prepareImageBytes(rawBytes: ByteArray, mime: String, ext: String): Pair<ByteArray, String> {
+        val normalizedMime = when {
+            mime == "image/png" || ext == "png" -> "image/png"
+            mime == "image/webp" || ext == "webp" -> "image/webp"
+            mime == "image/gif" || ext == "gif" -> "image/gif"
+            else -> "image/jpeg"
+        }
+        if (rawBytes.size <= 8 * 1024 * 1024 && normalizedMime in setOf("image/png", "image/jpeg", "image/webp", "image/gif")) {
+            return rawBytes to normalizedMime
+        }
+        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return rawBytes to normalizedMime
+        val maxDim = 4096
+        val targetBmp = if (bmp.width > maxDim || bmp.height > maxDim) {
+            val ratio = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
+            Bitmap.createScaledBitmap(
+                bmp,
+                (bmp.width * ratio).toInt().coerceAtLeast(1),
+                (bmp.height * ratio).toInt().coerceAtLeast(1),
+                true
+            )
+        } else bmp
+        val out = ByteArrayOutputStream()
+        val usePng = normalizedMime == "image/png" && targetBmp.width * targetBmp.height <= 4_000_000
+        if (usePng) {
+            targetBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            return out.toByteArray() to "image/png"
+        } else {
+            targetBmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            return out.toByteArray() to "image/jpeg"
+        }
+    }
+
+    private fun extractOfficeText(rawBytes: ByteArray, displayName: String, ext: String): String {
+        return runCatching {
+            val sb = StringBuilder()
+            sb.append("[Attached document: $displayName (${formatBytes(rawBytes.size)})]\n")
+            ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val n = entry.name.lowercase()
+                    val relevant = when (ext) {
+                        "docx" -> n == "word/document.xml" || n.startsWith("word/header") || n.startsWith("word/footer")
+                        "xlsx" -> n == "xl/sharedstrings.xml" || n.startsWith("xl/worksheets/sheet")
+                        "pptx" -> n.startsWith("ppt/slides/slide") && n.endsWith(".xml")
+                        else -> false
+                    }
+                    if (relevant) {
+                        val xml = zis.readBytes().toString(Charsets.UTF_8)
+                        val plain = xml
+                            .replace(Regex("</(w:p|a:p|row|si|t)>"), "\n")
+                            .replace(Regex("<[^>]+>"), " ")
+                            .replace("&amp;", "&")
+                            .replace("&lt;", "<")
+                            .replace("&gt;", ">")
+                            .replace("&quot;", "\"")
+                            .replace(Regex("[ \\t]+"), " ")
+                            .replace(Regex("\\n{3,}"), "\n\n")
+                            .trim()
+                        if (plain.isNotEmpty()) {
+                            sb.append("\n--- ${entry.name} ---\n").append(plain).append("\n")
+                        }
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+            sb.toString().trim()
+        }.getOrDefault("")
+    }
+
+    private fun isLikelyUtf8Text(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return true
+        val sampleLen = minOf(bytes.size, 8192)
+        var nonText = 0
+        for (i in 0 until sampleLen) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b == 0) return false
+            if (b < 0x09 || (b in 0x0E..0x1F && b != 0x1B)) nonText++
+        }
+        return (nonText.toFloat() / sampleLen.toFloat()) < 0.05f
     }
 
     fun formatBytes(bytes: Int): String = formatBytes(bytes.toLong())

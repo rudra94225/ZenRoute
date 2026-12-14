@@ -59,11 +59,19 @@ data class ProviderRuntimeState(
     }
 }
 
+data class ChatAttachmentPayload(
+    val filename: String,
+    val mimeType: String,
+    val base64Data: String,
+    val isImage: Boolean
+)
+
 data class ChatMessage(
     val role: String,
     val content: String,
     val imageBase64: String? = null,
-    val imageMimeType: String? = null
+    val imageMimeType: String? = null,
+    val binaryAttachment: ChatAttachmentPayload? = null
 )
 
 data class RouteResult(

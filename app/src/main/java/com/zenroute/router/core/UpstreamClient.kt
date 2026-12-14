@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -316,8 +315,8 @@ object UpstreamClient {
             messages.forEach { m ->
                 arr.put(JSONObject().apply {
                     put("role", m.role)
-                    if (!m.imageBase64.isNullOrBlank()) {
-                        val mime = m.imageMimeType ?: "image/jpeg"
+                    val bin = m.binaryAttachment
+                    if (!m.imageBase64.isNullOrBlank() || bin != null) {
                         val contentParts = JSONArray().apply {
                             if (m.content.isNotBlank()) {
                                 put(JSONObject().apply {
@@ -325,12 +324,33 @@ object UpstreamClient {
                                     put("text", m.content)
                                 })
                             }
-                            put(JSONObject().apply {
-                                put("type", "image_url")
-                                put("image_url", JSONObject().apply {
-                                    put("url", "data:$mime;base64,${m.imageBase64}")
+                            if (!m.imageBase64.isNullOrBlank()) {
+                                val mime = m.imageMimeType ?: "image/jpeg"
+                                put(JSONObject().apply {
+                                    put("type", "image_url")
+                                    put("image_url", JSONObject().apply {
+                                        put("url", "data:$mime;base64,${m.imageBase64}")
+                                    })
                                 })
-                            })
+                            }
+                            if (bin != null) {
+                                if (bin.isImage) {
+                                    put(JSONObject().apply {
+                                        put("type", "image_url")
+                                        put("image_url", JSONObject().apply {
+                                            put("url", "data:${bin.mimeType};base64,${bin.base64Data}")
+                                        })
+                                    })
+                                } else {
+                                    put(JSONObject().apply {
+                                        put("type", "file")
+                                        put("file", JSONObject().apply {
+                                            put("filename", bin.filename)
+                                            put("file_data", "data:${bin.mimeType};base64,${bin.base64Data}")
+                                        })
+                                    })
+                                }
+                            }
                         }
                         put("content", contentParts)
                     } else {
@@ -344,8 +364,8 @@ object UpstreamClient {
         val startMs = System.currentTimeMillis()
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 60_000
+            connectTimeout = 25_000
+            readTimeout = 300_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Authorization", "Bearer $apiKey")
@@ -357,7 +377,20 @@ object UpstreamClient {
         onConnectionOpen?.invoke(conn)
 
         try {
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+            val payloadBytes = body.toString().toByteArray(Charsets.UTF_8)
+            if (payloadBytes.size > 128 * 1024) {
+                conn.setFixedLengthStreamingMode(payloadBytes.size.toLong())
+            }
+            conn.outputStream.use { os ->
+                var offset = 0
+                val chunkSize = 64 * 1024
+                while (offset < payloadBytes.size) {
+                    val len = minOf(chunkSize, payloadBytes.size - offset)
+                    os.write(payloadBytes, offset, len)
+                    offset += len
+                }
+                os.flush()
+            }
             val code = conn.responseCode
             val headers = conn.headerFields.filterKeys { it != null }
 
@@ -446,6 +479,12 @@ object UpstreamClient {
                     put("data", msg.imageBase64)
                 }))
             }
+            msg.binaryAttachment?.let { bin ->
+                parts.put(JSONObject().put("inlineData", JSONObject().apply {
+                    put("mimeType", bin.mimeType)
+                    put("data", bin.base64Data)
+                }))
+            }
             if (parts.length() > 0) {
                 contents.put(JSONObject().apply {
                     put("role", geminiRole)
@@ -476,15 +515,28 @@ object UpstreamClient {
         val startMs = System.currentTimeMillis()
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 60_000
+            connectTimeout = 25_000
+            readTimeout = 300_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
         }
         onConnectionOpen?.invoke(conn)
 
         try {
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+            val payloadBytes = body.toString().toByteArray(Charsets.UTF_8)
+            if (payloadBytes.size > 128 * 1024) {
+                conn.setFixedLengthStreamingMode(payloadBytes.size.toLong())
+            }
+            conn.outputStream.use { os ->
+                var offset = 0
+                val chunkSize = 64 * 1024
+                while (offset < payloadBytes.size) {
+                    val len = minOf(chunkSize, payloadBytes.size - offset)
+                    os.write(payloadBytes, offset, len)
+                    offset += len
+                }
+                os.flush()
+            }
             val code = conn.responseCode
             val headers = conn.headerFields.filterKeys { it != null }
 

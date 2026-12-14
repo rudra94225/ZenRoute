@@ -77,7 +77,7 @@ class LocalProxyServer(
     }
 
     private suspend fun handleClient(socket: Socket, lanEnabled: Boolean) {
-        socket.soTimeout = 60_000
+        socket.soTimeout = 300_000
         socket.use { client ->
             val input = BufferedInputStream(client.getInputStream())
             val output = BufferedOutputStream(client.getOutputStream())
@@ -104,7 +104,7 @@ class LocalProxyServer(
             }
 
             val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-            val bodyBytes = if (contentLength in 1..4_000_000) {
+            val bodyBytes = if (contentLength in 1..55_000_000) {
                 readExactBytes(input, contentLength)
             } else {
                 ByteArray(0)

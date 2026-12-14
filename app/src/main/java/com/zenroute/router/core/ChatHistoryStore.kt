@@ -24,7 +24,8 @@ data class ChatSession(
     val updatedAtMs: Long,
     val providerId: String,
     val modelId: String,
-    val messages: List<SavedChatMessage>
+    val messages: List<SavedChatMessage>,
+    val customTitle: Boolean = false
 )
 
 class ChatHistoryStore(context: Context) {
@@ -34,17 +35,97 @@ class ChatHistoryStore(context: Context) {
     val sessions: StateFlow<List<ChatSession>> = _sessions.asStateFlow()
 
     @Synchronized
-    fun upsertSession(session: ChatSession) {
+    fun upsertSession(session: ChatSession, persistToDisk: Boolean = true) {
         val current = _sessions.value.toMutableList()
         val idx = current.indexOfFirst { it.id == session.id }
         if (idx >= 0) {
-            current[idx] = session
+            val existing = current[idx]
+            val keptTitle = if (existing.customTitle && !session.customTitle) existing.title else session.title
+            val keptCustom = existing.customTitle || session.customTitle
+            current[idx] = session.copy(title = keptTitle, customTitle = keptCustom)
         } else {
             current.add(0, session)
         }
         val sorted = current.sortedByDescending { it.updatedAtMs }.take(MAX_SESSIONS)
         _sessions.value = sorted
-        saveToDisk(sorted)
+        if (persistToDisk) saveToDisk(sorted)
+    }
+
+    @Synchronized
+    fun appendTurn(
+        sessionId: String,
+        providerId: String,
+        modelId: String,
+        userMessage: SavedChatMessage,
+        assistantPlaceholder: SavedChatMessage
+    ) {
+        val now = System.currentTimeMillis()
+        val existing = _sessions.value.firstOrNull { it.id == sessionId }
+        val updated = if (existing != null) {
+            val title = if (existing.customTitle) existing.title
+            else existing.title.ifBlank { buildTitle(userMessage.content) }
+            existing.copy(
+                title = title,
+                updatedAtMs = now,
+                providerId = providerId,
+                modelId = modelId,
+                messages = existing.messages + userMessage + assistantPlaceholder
+            )
+        } else {
+            ChatSession(
+                id = sessionId,
+                title = buildTitle(userMessage.content),
+                createdAtMs = now,
+                updatedAtMs = now,
+                providerId = providerId,
+                modelId = modelId,
+                messages = listOf(userMessage, assistantPlaceholder),
+                customTitle = false
+            )
+        }
+        upsertSession(updated, persistToDisk = true)
+    }
+
+    @Synchronized
+    fun updateMessage(
+        sessionId: String,
+        messageId: Long,
+        persistToDisk: Boolean = false,
+        transform: (SavedChatMessage) -> SavedChatMessage
+    ) {
+        val current = _sessions.value.toMutableList()
+        val sIdx = current.indexOfFirst { it.id == sessionId }
+        if (sIdx < 0) return
+        val session = current[sIdx]
+        val mIdx = session.messages.indexOfFirst { it.id == messageId }
+        if (mIdx < 0) return
+
+        val msgs = session.messages.toMutableList()
+        msgs[mIdx] = transform(msgs[mIdx])
+        current[sIdx] = session.copy(
+            updatedAtMs = System.currentTimeMillis(),
+            messages = msgs
+        )
+        val sorted = current.sortedByDescending { it.updatedAtMs }
+        _sessions.value = sorted
+        if (persistToDisk) saveToDisk(sorted)
+    }
+
+    @Synchronized
+    fun renameSession(sessionId: String, newTitle: String): Boolean {
+        val clean = newTitle.replace('\n', ' ').trim()
+        if (clean.isEmpty()) return false
+        val current = _sessions.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == sessionId }
+        if (idx < 0) return false
+        current[idx] = current[idx].copy(
+            title = clean.take(80),
+            customTitle = true,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        _sessions.value = current
+        saveToDisk(current)
+        return true
     }
 
     @Synchronized
@@ -95,7 +176,8 @@ class ChatHistoryStore(context: Context) {
                             updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis()),
                             providerId = o.optString("providerId", ""),
                             modelId = o.optString("modelId", ""),
-                            messages = msgs
+                            messages = msgs,
+                            customTitle = o.optBoolean("customTitle", false)
                         )
                     )
                 }
@@ -125,6 +207,7 @@ class ChatHistoryStore(context: Context) {
                     put("updatedAtMs", s.updatedAtMs)
                     put("providerId", s.providerId)
                     put("modelId", s.modelId)
+                    put("customTitle", s.customTitle)
                     put("messages", msgArr)
                 })
             }
