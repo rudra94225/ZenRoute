@@ -247,8 +247,10 @@ object ChatFileParser {
 
 object FileExportHelper {
 
-    // Full 52 MB limit (comfortably above the 50 MB minimum requirement) with ZERO artificial text truncation
+    // Supports files up to 52 MB while protecting Android heap from ZIP-bombs and Base64 OOM amplification
     const val MAX_ATTACHMENT_BYTES: Long = 52L * 1024L * 1024L
+    private const val MAX_DECOMPRESSED_BYTES: Long = 20L * 1024L * 1024L
+    private const val MAX_BINARY_BASE64_INPUT_BYTES: Long = 16L * 1024L * 1024L
 
     private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif")
     private val OFFICE_ZIP_EXTENSIONS = setOf("docx", "xlsx", "pptx")
@@ -342,8 +344,8 @@ object FileExportHelper {
     }
 
     /**
-     * Reads ANY file format (.txt, .md, code, .zip, .docx/.xlsx/.pptx, .png/.jpg/.webp, .pdf, audio, etc.)
-     * up to 52 MB completely with ZERO artificial text truncation.
+     * Reads text, code, Office XML, ZIP archives, images (downsampled safely up to 52 MB),
+     * and binary payloads with ZIP-bomb and Android heap OOM protection.
      */
     fun readPickedAttachmentDetailed(context: Context, uri: Uri): AttachmentReadResult {
         return try {
@@ -378,7 +380,7 @@ object FileExportHelper {
 
             val sizeLong = rawBytes.size.toLong()
 
-            // 1. Images (.png, .jpg, .jpeg, .webp, .gif, .bmp, .heic) up to 50+ MB
+            // 1. Images (.png, .jpg, .jpeg, .webp, .gif, .bmp, .heic) with OOM-safe subsampling
             val isImage = mime.startsWith("image/") || ext in IMAGE_EXTENSIONS
             if (isImage) {
                 val (finalBytes, finalMime) = prepareImageBytes(rawBytes, mime, ext)
@@ -395,7 +397,7 @@ object FileExportHelper {
                 )
             }
 
-            // 2. Office XML Documents (.docx, .xlsx, .pptx) — extract full readable text cleanly
+            // 2. Office XML Documents (.docx, .xlsx, .pptx) — bounded decompression prevents ZIP bombs
             if (ext in OFFICE_ZIP_EXTENSIONS) {
                 val extracted = extractOfficeText(rawBytes, displayName, ext)
                 if (extracted.isNotBlank()) {
@@ -412,16 +414,21 @@ object FileExportHelper {
                 }
             }
 
-            // 3. ZIP Archives (.zip) — extract ALL readable text/code files inside without 24k truncation
+            // 3. ZIP Archives (.zip) — bounded decompression up to MAX_DECOMPRESSED_BYTES
             if (mime == "application/zip" || ext == "zip") {
                 val sb = StringBuilder()
-                sb.append("[Attached ZIP archive: $displayName (${formatBytes(sizeLong)}) — FULL EXTRACTION]\n")
+                sb.append("[Attached ZIP archive: $displayName (${formatBytes(sizeLong)})]\n")
                 var extractedBytes = 0L
                 ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
                         if (!entry.isDirectory) {
-                            val entryBytes = readStreamUpToLimit(zis, MAX_ATTACHMENT_BYTES - extractedBytes)
+                            val remaining = (MAX_DECOMPRESSED_BYTES - extractedBytes).coerceAtLeast(0L)
+                            if (remaining == 0L) {
+                                sb.append("\n[Additional ZIP entries omitted after ${formatBytes(MAX_DECOMPRESSED_BYTES)} extracted text limit]\n")
+                                break
+                            }
+                            val entryBytes = readStreamUpToLimit(zis, remaining)
                             extractedBytes += entryBytes.size
                             val entryExt = entry.name.substringAfterLast('.', "").lowercase()
                             if (entryExt in TEXT_EXTENSIONS || isLikelyUtf8Text(entryBytes)) {
@@ -449,7 +456,7 @@ object FileExportHelper {
                 )
             }
 
-            // 4. Plain text / code / markdown / json / csv / xml / logs (FULL FILE, ZERO TRUNCATION!)
+            // 4. Plain text / code / markdown / json / csv / xml / logs
             val isTextFile = mime.startsWith("text/") ||
                 mime == "application/json" ||
                 mime == "application/xml" ||
@@ -458,6 +465,11 @@ object FileExportHelper {
                 isLikelyUtf8Text(rawBytes)
 
             if (isTextFile) {
+                if (sizeLong > MAX_DECOMPRESSED_BYTES) {
+                    return AttachmentReadResult.Error(
+                        "Text file is ${formatBytes(sizeLong)} — max safe text attachment is ${formatBytes(MAX_DECOMPRESSED_BYTES)}."
+                    )
+                }
                 val fullText = String(rawBytes, Charsets.UTF_8)
                 val fenceLang = if (ext.isNotBlank() && ext.length <= 10) ext else ""
                 val wrapped = "[Attached file: $displayName (${formatBytes(sizeLong)}, ${fullText.length} chars — COMPLETE FILE)]\n```$fenceLang\n$fullText\n```"
@@ -473,7 +485,12 @@ object FileExportHelper {
                 )
             }
 
-            // 5. PDF, Audio, Video, or ANY other binary format up to 50+ MB -> Base64 binary payload
+            // 5. PDF, Audio, Video, or other binary format -> Base64 guarded against mobile heap OOM
+            if (sizeLong > MAX_BINARY_BASE64_INPUT_BYTES) {
+                return AttachmentReadResult.Error(
+                    "Binary file is ${formatBytes(sizeLong)} — max safe Base64 upload on mobile is ${formatBytes(MAX_BINARY_BASE64_INPUT_BYTES)}."
+                )
+            }
             val b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
             AttachmentReadResult.Success(
                 PickedAttachment(
@@ -501,7 +518,7 @@ object FileExportHelper {
             if (read == -1) break
             total += read
             if (total > maxBytes) {
-                throw IllegalArgumentException("File exceeds the 50 MB upload limit.")
+                throw IllegalArgumentException("File exceeds the ${formatBytes(maxBytes)} processing limit.")
             }
             out.write(buf, 0, read)
         }
@@ -509,8 +526,9 @@ object FileExportHelper {
     }
 
     /**
-     * Preserves original crisp bytes & MIME (e.g. PNG) for images <= 8 MB.
-     * For massive 8 MB–52 MB images, scales cleanly to max 4096px so APIs and RAM stay happy.
+     * Preserves original crisp bytes & MIME for images <= 6 MB.
+     * For larger images (6 MB-52 MB), probes bounds first and subsamples with inSampleSize
+     * so huge photos never allocate full-resolution bitmaps in RAM before scaling.
      */
     private fun prepareImageBytes(rawBytes: ByteArray, mime: String, ext: String): Pair<ByteArray, String> {
         val normalizedMime = when {
@@ -519,28 +537,53 @@ object FileExportHelper {
             mime == "image/gif" || ext == "gif" -> "image/gif"
             else -> "image/jpeg"
         }
-        if (rawBytes.size <= 8 * 1024 * 1024 && normalizedMime in setOf("image/png", "image/jpeg", "image/webp", "image/gif")) {
+        if (rawBytes.size <= 6 * 1024 * 1024 && normalizedMime in setOf("image/png", "image/jpeg", "image/webp", "image/gif")) {
             return rawBytes to normalizedMime
         }
-        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return rawBytes to normalizedMime
-        val maxDim = 4096
-        val targetBmp = if (bmp.width > maxDim || bmp.height > maxDim) {
-            val ratio = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
-            Bitmap.createScaledBitmap(
-                bmp,
-                (bmp.width * ratio).toInt().coerceAtLeast(1),
-                (bmp.height * ratio).toInt().coerceAtLeast(1),
+
+        val maxDim = 2048
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+
+        var sampleSize = 1
+        val srcMax = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+        while (srcMax > 0 && (srcMax / (sampleSize * 2)) >= maxDim) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            ?: return rawBytes to normalizedMime
+
+        val targetBmp = if (decoded.width > maxDim || decoded.height > maxDim) {
+            val ratio = maxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+            val scaled = Bitmap.createScaledBitmap(
+                decoded,
+                (decoded.width * ratio).toInt().coerceAtLeast(1),
+                (decoded.height * ratio).toInt().coerceAtLeast(1),
                 true
             )
-        } else bmp
-        val out = ByteArrayOutputStream()
-        val usePng = normalizedMime == "image/png" && targetBmp.width * targetBmp.height <= 4_000_000
-        if (usePng) {
-            targetBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-            return out.toByteArray() to "image/png"
+            if (scaled !== decoded) decoded.recycle()
+            scaled
         } else {
-            targetBmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
-            return out.toByteArray() to "image/jpeg"
+            decoded
+        }
+
+        return try {
+            val out = ByteArrayOutputStream()
+            val usePng = normalizedMime == "image/png" && targetBmp.width * targetBmp.height <= 2_500_000
+            if (usePng) {
+                targetBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray() to "image/png"
+            } else {
+                targetBmp.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                out.toByteArray() to "image/jpeg"
+            }
+        } finally {
+            targetBmp.recycle()
         }
     }
 
@@ -548,6 +591,7 @@ object FileExportHelper {
         return runCatching {
             val sb = StringBuilder()
             sb.append("[Attached document: $displayName (${formatBytes(rawBytes.size)})]\n")
+            var totalDecompressed = 0L
             ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
@@ -559,7 +603,11 @@ object FileExportHelper {
                         else -> false
                     }
                     if (relevant) {
-                        val xml = zis.readBytes().toString(Charsets.UTF_8)
+                        val remaining = (MAX_DECOMPRESSED_BYTES - totalDecompressed).coerceAtLeast(0L)
+                        if (remaining == 0L) break
+                        val xmlBytes = readStreamUpToLimit(zis, remaining)
+                        totalDecompressed += xmlBytes.size
+                        val xml = String(xmlBytes, Charsets.UTF_8)
                         val plain = xml
                             .replace(Regex("</(w:p|a:p|row|si|t)>"), "\n")
                             .replace(Regex("<[^>]+>"), " ")

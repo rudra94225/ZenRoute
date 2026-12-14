@@ -94,6 +94,56 @@ object UpstreamClient {
         return spec.baseUrl.replace("{account_id}", accountId.trim()).trimEnd('/')
     }
 
+    /**
+     * Converts raw upstream JSON/HTML errors into clean, human-readable messages.
+     */
+    fun formatReadableError(raw: String?, httpCode: Int? = null): String {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) {
+            return when (httpCode) {
+                401, 403 -> "Invalid or unauthorized API key. Check your key in the Keys tab."
+                404 -> "Selected model was not found on this provider. Tap Sync Live to refresh models."
+                413 -> "Request payload is too large for this provider's limit."
+                429 -> "Rate limit reached (HTTP 429). Try another provider or wait for cooldown."
+                in 500..599 -> "Provider server is temporarily unavailable (HTTP $httpCode)."
+                else -> "Request failed${if (httpCode != null) " (HTTP $httpCode)" else ""}."
+            }
+        }
+
+        // Try parsing standard OpenAI / Gemini / Cloudflare JSON error envelopes
+        val extracted = runCatching {
+            val root = JSONObject(text)
+            val errObj = root.optJSONObject("error")
+            val errorsArr = root.optJSONArray("errors")
+            when {
+                errObj != null -> errObj.optString("message").ifBlank { errObj.optString("status") }
+                errorsArr != null && errorsArr.length() > 0 ->
+                    errorsArr.optJSONObject(0)?.optString("message").orEmpty()
+                root.has("message") -> root.optString("message")
+                root.has("detail") -> root.optString("detail")
+                else -> ""
+            }
+        }.getOrDefault("").trim()
+
+        val cleaned = if (extracted.isNotBlank()) {
+            extracted
+        } else if (text.startsWith("<") && text.contains(">")) {
+            text.replace(Regex("<[^>]+>"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        } else {
+            text
+        }
+
+        val prefix = when (httpCode) {
+            401, 403 -> "Authentication error: "
+            429 -> "Rate limit (429): "
+            else -> ""
+        }
+        val compact = cleaned.replace(Regex("\\s+"), " ").take(220)
+        return (prefix + compact).ifBlank { "Request failed." }
+    }
+
     fun fetchAvailableModels(
         spec: ProviderSpec,
         apiKey: String,
@@ -138,7 +188,7 @@ object UpstreamClient {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
-                throw UpstreamHttpException(code, emptyMap(), err.ifBlank { "HTTP $code fetching models" })
+                throw UpstreamHttpException(code, emptyMap(), formatReadableError(err, code))
             }
             val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
             val discovered = LinkedHashSet<String>()
@@ -171,18 +221,19 @@ object UpstreamClient {
     }
 
     private fun fetchGeminiModels(spec: ProviderSpec, apiKey: String): List<String> {
-        val urlStr = "${spec.baseUrl.trimEnd('/')}/models?key=$apiKey&pageSize=100"
+        val urlStr = "${spec.baseUrl.trimEnd('/')}/models?pageSize=100"
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
             readTimeout = 20_000
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("x-goog-api-key", apiKey)
         }
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
-                throw UpstreamHttpException(code, emptyMap(), err.ifBlank { "HTTP $code fetching Gemini models" })
+                throw UpstreamHttpException(code, emptyMap(), formatReadableError(err, code))
             }
             val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val arr = JSONObject(raw).optJSONArray("models") ?: JSONArray()
@@ -223,7 +274,7 @@ object UpstreamClient {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
-                throw UpstreamHttpException(code, emptyMap(), err.ifBlank { "HTTP $code fetching Cloudflare models" })
+                throw UpstreamHttpException(code, emptyMap(), formatReadableError(err, code))
             }
             val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val arr = JSONObject(raw).optJSONArray("result") ?: JSONArray()
@@ -398,7 +449,7 @@ object UpstreamClient {
                 val errBody = runCatching {
                     conn.errorStream?.bufferedReader()?.readText()
                 }.getOrNull().orEmpty()
-                throw UpstreamHttpException(code, headers, errBody.ifBlank { "HTTP $code" })
+                throw UpstreamHttpException(code, headers, formatReadableError(errBody, code))
             }
 
             if (stream) {
@@ -410,7 +461,8 @@ object UpstreamClient {
                         val trimmed = line!!.trim()
                         if (!trimmed.startsWith("data:")) continue
                         val payload = trimmed.removePrefix("data:").trim()
-                        if (payload == "[DONE]" || payload.isEmpty()) break
+                        if (payload == "[DONE]") break
+                        if (payload.isEmpty()) continue
                         val (contentDelta, thinkDelta) = extractOpenAiStreamParts(payload)
                         if (!thinkDelta.isNullOrEmpty()) {
                             thinkFull.append(thinkDelta)
@@ -462,7 +514,7 @@ object UpstreamClient {
         onConnectionOpen: ((HttpURLConnection?) -> Unit)?
     ): UpstreamResponse {
         val stream = onStreamDelta != null
-        val action = if (stream) "streamGenerateContent?alt=sse&key=$apiKey" else "generateContent?key=$apiKey"
+        val action = if (stream) "streamGenerateContent?alt=sse" else "generateContent"
         val endpoint = "${spec.baseUrl.trimEnd('/')}/models/$model:$action"
 
         val systemParts = messages.filter { it.role == "system" }.joinToString("\n") { it.content }
@@ -519,6 +571,7 @@ object UpstreamClient {
             readTimeout = 300_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("x-goog-api-key", apiKey)
         }
         onConnectionOpen?.invoke(conn)
 
@@ -544,7 +597,7 @@ object UpstreamClient {
                 val errBody = runCatching {
                     conn.errorStream?.bufferedReader()?.readText()
                 }.getOrNull().orEmpty()
-                throw UpstreamHttpException(code, headers, errBody.ifBlank { "HTTP $code" })
+                throw UpstreamHttpException(code, headers, formatReadableError(errBody, code))
             }
 
             if (stream) {

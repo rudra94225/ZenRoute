@@ -28,13 +28,13 @@ class RouterEngine(
     private val _snapshot = MutableStateFlow(RouterLiveSnapshot())
     val snapshot: StateFlow<RouterLiveSnapshot> = _snapshot.asStateFlow()
 
-    fun setServerRunning(running: Boolean, port: Int, lanEnabled: Boolean) {
+    fun setServerRunning(running: Boolean, port: Int, lanEnabled: Boolean, statusOverride: String? = null) {
         _snapshot.value = _snapshot.value.copy(
             isRunning = running,
             port = port,
             lanEnabled = lanEnabled,
             activeProviderName = if (running) _snapshot.value.activeProviderName.ifBlank { "Ready" } else "Offline",
-            recentLog = if (running) {
+            recentLog = statusOverride ?: if (running) {
                 val host = if (lanEnabled) "0.0.0.0:$port" else "127.0.0.1:$port"
                 "Listening on http://$host/v1"
             } else {
@@ -153,7 +153,11 @@ class RouterEngine(
                         }
                     }
 
-                    cooldowns.recordRateLimitOrFailure(spec.id, httpEx.code, httpEx.headers, httpEx.message)
+                    // Do not punish a healthy provider with a cooldown on client-side payload errors (400/413/422)
+                    val isClientPayloadError = httpEx.code in listOf(400, 413, 422)
+                    if (!isClientPayloadError) {
+                        cooldowns.recordRateLimitOrFailure(spec.id, httpEx.code, httpEx.headers, httpEx.message)
+                    }
                     lastError = httpEx
                     failovers++
                     _snapshot.value = _snapshot.value.copy(
@@ -172,9 +176,8 @@ class RouterEngine(
             }
         }
 
-        throw IllegalStateException(
-            "Request failed across configured providers. Last error: ${lastError?.message ?: "Unknown"}"
-        )
+        val cleanReason = UpstreamClient.formatReadableError(lastError?.message)
+        throw IllegalStateException(cleanReason)
     }
 
     private fun firstUnblockedModel(spec: ProviderSpec): String? {

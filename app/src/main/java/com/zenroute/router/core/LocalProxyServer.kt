@@ -18,8 +18,9 @@ import java.net.Socket
 import java.net.SocketException
 
 /**
- * Ultra-lightweight native Coroutines HTTP/1.1 + SSE proxy server exposing
- * an OpenAI-compatible /v1 API with zero heavy server libraries.
+ * Hardened, zero-dependency Kotlin Coroutines HTTP/1.1 + SSE proxy server exposing
+ * an OpenAI-compatible /v1 API with constant-time Bearer authentication on all /v1 routes,
+ * strict non-wildcard CORS, chunked Transfer-Encoding support, and safe SSE error framing.
  */
 class LocalProxyServer(
     private val routerEngine: RouterEngine,
@@ -33,6 +34,9 @@ class LocalProxyServer(
     var isRunning: Boolean = false
         private set
 
+    @Volatile
+    private var activePort: Int = 8080
+
     @Synchronized
     fun start(port: Int, lanEnabled: Boolean) {
         if (isRunning) stop()
@@ -45,6 +49,7 @@ class LocalProxyServer(
             reuseAddress = true
         }
         serverSocket = socket
+        activePort = port
         isRunning = true
         routerEngine.setServerRunning(true, port, lanEnabled)
 
@@ -54,11 +59,11 @@ class LocalProxyServer(
             while (isActive && !socket.isClosed) {
                 try {
                     val client = socket.accept()
-                    launch { handleClient(client, lanEnabled) }
+                    launch { handleClient(client) }
                 } catch (_: SocketException) {
                     break
                 } catch (_: Exception) {
-                    // Keep listening on transient socket error
+                    // Keep listening on transient accept error
                 }
             }
         }
@@ -73,10 +78,10 @@ class LocalProxyServer(
         acceptJob = null
         serverScope?.cancel()
         serverScope = null
-        routerEngine.setServerRunning(false, 8080, false)
+        routerEngine.setServerRunning(false, activePort, false)
     }
 
-    private suspend fun handleClient(socket: Socket, lanEnabled: Boolean) {
+    private suspend fun handleClient(socket: Socket) {
         socket.soTimeout = 300_000
         socket.use { client ->
             val input = BufferedInputStream(client.getInputStream())
@@ -98,40 +103,64 @@ class LocalProxyServer(
                 }
             }
 
+            // Reject browser cross-site CORS preflights by omitting Access-Control-Allow-Origin
             if (method == "OPTIONS") {
                 writeJsonResponse(output, 204, "No Content", "")
                 return
             }
 
-            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-            val bodyBytes = if (contentLength in 1..55_000_000) {
-                readExactBytes(input, contentLength)
-            } else {
-                ByteArray(0)
+            // Read request body (supports both Content-Length and Transfer-Encoding: chunked)
+            val transferEncoding = headers["transfer-encoding"]?.lowercase().orEmpty()
+            val bodyBytes = try {
+                if (transferEncoding.contains("chunked")) {
+                    readChunkedBody(input, MAX_BODY_BYTES)
+                } else {
+                    val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                    if (contentLength > MAX_BODY_BYTES) {
+                        val err = JSONObject().put(
+                            "error",
+                            JSONObject().put("message", "Payload exceeds 20 MB proxy limit")
+                        ).toString()
+                        writeJsonResponse(output, 413, "Payload Too Large", err)
+                        return
+                    }
+                    if (contentLength > 0) readExactBytes(input, contentLength) else ByteArray(0)
+                }
+            } catch (e: PayloadTooLargeException) {
+                val err = JSONObject().put(
+                    "error",
+                    JSONObject().put("message", e.message ?: "Payload too large")
+                ).toString()
+                writeJsonResponse(output, 413, "Payload Too Large", err)
+                return
             }
 
-            val localToken = keyVault.getOrCreateLocalToken()
-            val authHeader = headers["authorization"]?.removePrefix("Bearer ")?.trim()
-            val isLoopback = client.inetAddress.isLoopbackAddress
-            if (lanEnabled && !isLoopback && authHeader != localToken) {
-                val err = JSONObject().put("error", JSONObject().put("message", "Invalid or missing Bearer token")).toString()
+            // Health route does not expose keys or model inference
+            if (method == "GET" && (path == "/" || path == "/health")) {
+                val snap = routerEngine.snapshot.value
+                val json = JSONObject().apply {
+                    put("status", "ok")
+                    put("app", "ZenRoute")
+                    put("active_provider", snap.activeProviderName)
+                    put("active_model", snap.activeModelName)
+                    put("served", snap.totalRequestsServed)
+                }.toString()
+                writeJsonResponse(output, 200, "OK", json)
+                return
+            }
+
+            // Enforce constant-time Bearer token authentication on ALL /v1 routes (both loopback & LAN)
+            val authToken = extractBearerToken(headers["authorization"])
+            if (!keyVault.verifyLocalToken(authToken)) {
+                val err = JSONObject().put(
+                    "error",
+                    JSONObject().put("message", "Invalid or missing Bearer token. Copy your zr_ token from ZenRoute's Link tab.")
+                ).toString()
                 writeJsonResponse(output, 401, "Unauthorized", err)
                 return
             }
 
             when {
-                method == "GET" && (path == "/" || path == "/health") -> {
-                    val snap = routerEngine.snapshot.value
-                    val json = JSONObject().apply {
-                        put("status", "ok")
-                        put("app", "ZenRoute")
-                        put("active_provider", snap.activeProviderName)
-                        put("active_model", snap.activeModelName)
-                        put("served", snap.totalRequestsServed)
-                    }.toString()
-                    writeJsonResponse(output, 200, "OK", json)
-                }
-
                 method == "GET" && path == "/v1/models" -> {
                     val models = JSONArray()
                     models.put(JSONObject().apply {
@@ -167,13 +196,25 @@ class LocalProxyServer(
         }
     }
 
+    private fun extractBearerToken(headerValue: String?): String? {
+        val raw = headerValue?.trim() ?: return null
+        if (raw.length < 7) return null
+        if (raw.regionMatches(0, "bearer ", 0, 7, ignoreCase = true)) {
+            return raw.substring(7).trim()
+        }
+        return null
+    }
+
     private suspend fun handleChatCompletions(rawBody: String, output: BufferedOutputStream) {
+        var headersWritten = false
+        val streamId = "chatcmpl-zenroute-${System.currentTimeMillis()}"
+
         try {
             val req = JSONObject(rawBody)
             val model = req.optString("model", "auto")
             val stream = req.optBoolean("stream", false)
-            val temperature = if (req.has("temperature")) req.optDouble("temperature") else null
-            val maxTokens = if (req.has("max_tokens")) req.optInt("max_tokens") else null
+            val temperature = if (req.has("temperature") && !req.isNull("temperature")) req.optDouble("temperature") else null
+            val maxTokens = if (req.has("max_tokens") && !req.isNull("max_tokens")) req.optInt("max_tokens") else null
 
             val msgArr = req.optJSONArray("messages") ?: JSONArray()
             val messages = buildList {
@@ -181,28 +222,42 @@ class LocalProxyServer(
                     val m = msgArr.getJSONObject(i)
                     val role = m.optString("role", "user")
                     val contentVal = m.opt("content")
+                    var imageBase64: String? = null
+                    var imageMime: String? = null
+
                     val contentStr = when (contentVal) {
                         is String -> contentVal
                         is JSONArray -> {
                             val sb = StringBuilder()
                             for (j in 0 until contentVal.length()) {
-                                val part = contentVal.optJSONObject(j)
-                                if (part?.optString("type") == "text") {
-                                    sb.append(part.optString("text", ""))
+                                val part = contentVal.optJSONObject(j) ?: continue
+                                when (part.optString("type")) {
+                                    "text" -> sb.append(part.optString("text", ""))
+                                    "image_url" -> {
+                                        val url = part.optJSONObject("image_url")?.optString("url", "").orEmpty()
+                                        if (url.startsWith("data:") && url.contains(";base64,")) {
+                                            imageMime = url.substringAfter("data:").substringBefore(";base64,")
+                                            imageBase64 = url.substringAfter(";base64,")
+                                        }
+                                    }
                                 }
                             }
                             sb.toString()
                         }
                         else -> ""
                     }
-                    add(ChatMessage(role, contentStr))
+                    add(
+                        ChatMessage(
+                            role = role,
+                            content = contentStr,
+                            imageBase64 = imageBase64,
+                            imageMimeType = imageMime
+                        )
+                    )
                 }
             }
 
             if (stream) {
-                val streamId = "chatcmpl-zenroute-${System.currentTimeMillis()}"
-                var headersWritten = false
-
                 fun ensureSseHeaders() {
                     if (!headersWritten) {
                         val head = buildString {
@@ -210,7 +265,6 @@ class LocalProxyServer(
                             append("Content-Type: text/event-stream; charset=utf-8\r\n")
                             append("Cache-Control: no-cache\r\n")
                             append("Connection: close\r\n")
-                            append("Access-Control-Allow-Origin: *\r\n")
                             append("\r\n")
                         }
                         output.write(head.toByteArray(Charsets.UTF_8))
@@ -251,14 +305,24 @@ class LocalProxyServer(
                 writeJsonResponse(output, 200, "OK", json)
             }
         } catch (ex: Exception) {
+            val cleanMsg = UpstreamClient.formatReadableError(ex.message)
             val err = JSONObject().put(
                 "error",
                 JSONObject().apply {
-                    put("message", ex.message ?: "Router error")
+                    put("message", cleanMsg)
                     put("type", "zenroute_error")
                 }
             ).toString()
-            writeJsonResponse(output, 502, "Bad Gateway", err)
+            if (headersWritten) {
+                // Safe SSE error framing when HTTP 200 SSE headers are already on the wire
+                runCatching {
+                    output.write("data: $err\n\n".toByteArray(Charsets.UTF_8))
+                    output.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                    output.flush()
+                }
+            } else {
+                writeJsonResponse(output, 502, "Bad Gateway", err)
+            }
         }
     }
 
@@ -268,9 +332,7 @@ class LocalProxyServer(
             append("HTTP/1.1 $status $reason\r\n")
             append("Content-Type: application/json; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Authorization, Content-Type\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
             append("Connection: close\r\n")
             append("\r\n")
         }
@@ -305,6 +367,36 @@ class LocalProxyServer(
             if (count == -1) break
             read += count
         }
-        return out
+        return if (read == length) out else out.copyOf(read)
+    }
+
+    private fun readChunkedBody(input: BufferedInputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readAsciiLine(input)?.substringBefore(';')?.trim() ?: break
+            val chunkSize = sizeLine.toIntOrNull(16) ?: break
+            if (chunkSize == 0) {
+                // Consume trailing headers until blank line
+                while (true) {
+                    val trailer = readAsciiLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            if (out.size() + chunkSize > maxBytes) {
+                throw PayloadTooLargeException("Chunked payload exceeds 20 MB proxy limit")
+            }
+            val chunk = readExactBytes(input, chunkSize)
+            out.write(chunk)
+            // Consume trailing CRLF after chunk payload
+            readAsciiLine(input)
+        }
+        return out.toByteArray()
+    }
+
+    private class PayloadTooLargeException(message: String) : Exception(message)
+
+    companion object {
+        private const val MAX_BODY_BYTES = 20_000_000
     }
 }

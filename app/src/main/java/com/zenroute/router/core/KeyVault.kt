@@ -6,7 +6,9 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -17,13 +19,30 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * Hardware-backed Android Keystore AES-256-GCM vault for API keys,
- * plus passphrase-protected PBKDF2-HMAC-SHA256 encrypted JSON backup/restore.
+ * with O(1) in-memory presence caching (zero Keystore calls on the UI thread),
+ * constant-time token verification, and PBKDF2-HMAC-SHA256 encrypted JSON backup/restore.
  */
 class KeyVault(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val keyStore: KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
+    // Fast in-memory presence cache so UI refreshes never hit Android Keystore on the main thread
+    private val presenceCache = ConcurrentHashMap<String, Boolean>()
+
+    @Volatile
+    private var cachedLocalToken: String? = null
+
+    init {
+        // Seed presence cache from SharedPreferences keys without triggering Keystore decryption
+        for ((k, v) in prefs.all) {
+            if (k.startsWith(KEY_PREFIX) && v is String && v.isNotBlank()) {
+                presenceCache[k.removePrefix(KEY_PREFIX)] = true
+            }
+        }
+    }
+
+    @Synchronized
     private fun getOrCreateMasterKey(): SecretKey {
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
@@ -73,41 +92,76 @@ class KeyVault(context: Context) {
         val trimmed = apiKey.trim()
         if (trimmed.isEmpty()) {
             prefs.edit().remove(KEY_PREFIX + providerId).apply()
+            presenceCache[providerId] = false
         } else {
             prefs.edit().putString(KEY_PREFIX + providerId, encrypt(trimmed)).apply()
+            presenceCache[providerId] = true
         }
     }
 
     fun getApiKey(providerId: String): String? {
-        val raw = prefs.getString(KEY_PREFIX + providerId, null) ?: return null
-        return decrypt(raw)?.takeIf { it.isNotBlank() }
+        val raw = prefs.getString(KEY_PREFIX + providerId, null)
+        if (raw.isNullOrBlank()) {
+            presenceCache[providerId] = false
+            return null
+        }
+        val decrypted = decrypt(raw)?.takeIf { it.isNotBlank() }
+        presenceCache[providerId] = decrypted != null
+        return decrypted
     }
 
-    fun hasApiKey(providerId: String): Boolean = !getApiKey(providerId).isNullOrBlank()
+    fun hasApiKey(providerId: String): Boolean {
+        return presenceCache.getOrPut(providerId) {
+            !prefs.getString(KEY_PREFIX + providerId, null).isNullOrBlank()
+        }
+    }
 
     fun getAllKeys(): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         for ((k, v) in prefs.all) {
             if (k.startsWith(KEY_PREFIX) && v is String) {
                 val id = k.removePrefix(KEY_PREFIX)
-                decrypt(v)?.takeIf { it.isNotBlank() }?.let { out[id] = it }
+                val plain = decrypt(v)?.takeIf { it.isNotBlank() }
+                presenceCache[id] = plain != null
+                if (plain != null) out[id] = plain
             }
         }
         return out
     }
 
     fun getOrCreateLocalToken(): String {
-        val stored = prefs.getString(LOCAL_TOKEN_KEY, null)?.let { decrypt(it) }
-        if (!stored.isNullOrBlank()) return stored
-        return regenerateLocalToken()
+        cachedLocalToken?.let { return it }
+        synchronized(this) {
+            cachedLocalToken?.let { return it }
+            val stored = prefs.getString(LOCAL_TOKEN_KEY, null)?.let { decrypt(it) }
+            if (!stored.isNullOrBlank()) {
+                cachedLocalToken = stored
+                return stored
+            }
+            return regenerateLocalToken()
+        }
     }
 
+    @Synchronized
     fun regenerateLocalToken(): String {
         val bytes = ByteArray(18)
         SecureRandom().nextBytes(bytes)
         val token = "zr_" + Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         prefs.edit().putString(LOCAL_TOKEN_KEY, encrypt(token)).apply()
+        cachedLocalToken = token
         return token
+    }
+
+    /**
+     * Constant-time verification of the local gateway Bearer token to prevent timing leaks.
+     */
+    fun verifyLocalToken(candidate: String?): Boolean {
+        if (candidate.isNullOrBlank()) return false
+        val expected = getOrCreateLocalToken()
+        return MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            candidate.trim().toByteArray(Charsets.UTF_8)
+        )
     }
 
     fun exportEncryptedBackup(passphrase: String): String {

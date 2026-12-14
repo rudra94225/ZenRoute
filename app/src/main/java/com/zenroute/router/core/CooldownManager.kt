@@ -1,8 +1,14 @@
 package com.zenroute.router.core
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 class CooldownManager(
@@ -16,6 +22,9 @@ class CooldownManager(
     private val requestCounts = ConcurrentHashMap<String, Int>()
     private val lastErrors = ConcurrentHashMap<String, String>()
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var expiryTimerJob: Job? = null
+
     private val _states = MutableStateFlow<List<ProviderRuntimeState>>(emptyList())
     val states: StateFlow<List<ProviderRuntimeState>> = _states.asStateFlow()
 
@@ -26,9 +35,17 @@ class CooldownManager(
     fun refresh() {
         val now = System.currentTimeMillis()
         val syncing = registry.syncingIds.value
+        var earliestExpiry = Long.MAX_VALUE
+
         _states.value = registry.providers.value.map { spec ->
             val until = cooldownUntil[spec.id] ?: 0L
-            val activeUntil = if (until > now) until else 0L
+            val activeUntil = if (until > now) {
+                if (until < earliestExpiry) earliestExpiry = until
+                until
+            } else {
+                if (until > 0L) cooldownUntil.remove(spec.id)
+                0L
+            }
             ProviderRuntimeState(
                 spec = spec,
                 hasKey = registry.hasValidCredentials(spec),
@@ -41,6 +58,18 @@ class CooldownManager(
                 totalRequests = requestCounts[spec.id] ?: 0,
                 lastError = lastErrors[spec.id]
             )
+        }
+
+        scheduleAutoRecoveryRefresh(earliestExpiry, now)
+    }
+
+    private fun scheduleAutoRecoveryRefresh(earliestExpiry: Long, now: Long) {
+        expiryTimerJob?.cancel()
+        if (earliestExpiry == Long.MAX_VALUE) return
+        val waitMs = (earliestExpiry - now + 150L).coerceAtLeast(250L)
+        expiryTimerJob = scope.launch {
+            delay(waitMs)
+            refresh()
         }
     }
 

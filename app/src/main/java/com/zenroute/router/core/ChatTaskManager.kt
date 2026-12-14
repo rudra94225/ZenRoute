@@ -28,9 +28,9 @@ data class ActiveChatTask(
 
 /**
  * Application-scoped concurrent chat runner.
- * Keeps AI generations running smoothly in the background when you tap New Chat,
- * switch chats, or switch tabs—and tracks which models are currently busy so other
- * chats automatically use idle models without blocking your workflow.
+ * Keeps AI generations running smoothly in the background across New Chat, chat switching,
+ * and tab navigation—without artificially locking users out of using the same cloud model
+ * across multiple chats.
  */
 class ChatTaskManager(
     private val appPrefs: AppPrefs,
@@ -65,7 +65,7 @@ class ChatTaskManager(
     }
 
     /**
-     * Picks the best available idle (providerId, modelId) not currently busy in another chat.
+     * Picks the best available idle (providerId, modelId) not currently active in another chat.
      * Prefers starred Favorites first, then healthy connected providers.
      */
     fun findIdleProviderAndModel(excludingSessionId: String? = null): Pair<String, String>? {
@@ -75,7 +75,6 @@ class ChatTaskManager(
         if (connected.isEmpty()) return null
         val connectedIds = connected.map { it.id }.toSet()
 
-        // 1. Try idle Favorite models first
         for (fav in settings.favorites) {
             if (fav.providerId in connectedIds &&
                 !appPrefs.isModelBlocked(fav.providerId, fav.modelId) &&
@@ -85,7 +84,6 @@ class ChatTaskManager(
             }
         }
 
-        // 2. Try idle providers (prefer a provider with NO busy models right now)
         val busyProviders = _activeTasks.value.values
             .filter { excludingSessionId == null || it.sessionId != excludingSessionId }
             .map { it.providerId }
@@ -108,10 +106,10 @@ class ChatTaskManager(
         modelId: String,
         displayUserText: String,
         attachmentSummary: String,
-        apiMessages: List<ChatMessage>
+        apiMessages: List<ChatMessage>,
+        apiContextText: String = ""
     ): Boolean {
         if (isSessionRunning(sessionId)) return false
-        if (getBusyTaskForModel(providerId, modelId, excludingSessionId = sessionId) != null) return false
 
         val userMsgId = System.nanoTime()
         val replyMsgId = userMsgId + 1L
@@ -119,7 +117,8 @@ class ChatTaskManager(
             id = userMsgId,
             role = "user",
             content = displayUserText,
-            attachmentSummary = attachmentSummary
+            attachmentSummary = attachmentSummary,
+            apiContextText = apiContextText
         )
         val replyPlaceholder = SavedChatMessage(
             id = replyMsgId,
@@ -170,7 +169,7 @@ class ChatTaskManager(
                 } else {
                     "Streaming..."
                 }
-                val shouldPersist = now - lastDiskFlushMs.get() >= 1500L
+                val shouldPersist = now - lastDiskFlushMs.get() >= 2500L
                 if (shouldPersist) lastDiskFlushMs.set(now)
 
                 updateTaskStatus(sessionId, newStatus)
@@ -210,14 +209,15 @@ class ChatTaskManager(
             } catch (_: CancellationException) {
                 historyStore.updateMessage(sessionId, replyMsgId, persistToDisk = true) { msg ->
                     msg.copy(
-                        content = msg.content.ifBlank { "Stopped by user. Switch provider or model and send again." },
+                        content = msg.content.ifBlank { "Stopped by user. Tap Retry or switch models to send again." },
                         meta = "Stopped by user"
                     )
                 }
             } catch (e: Exception) {
+                val cleanErr = UpstreamClient.formatReadableError(e.message)
                 historyStore.updateMessage(sessionId, replyMsgId, persistToDisk = true) { msg ->
                     msg.copy(
-                        content = e.message ?: "Request failed",
+                        content = cleanErr,
                         meta = "Error"
                     )
                 }
@@ -244,7 +244,7 @@ class ChatTaskManager(
             historyStore.updateMessage(sessionId, existing.replyMessageId, persistToDisk = true) { msg ->
                 if (msg.meta == "Routing..." || msg.meta == "Thinking..." || msg.meta == "Streaming...") {
                     msg.copy(
-                        content = msg.content.ifBlank { "Stopped by user. Switch provider or model and send again." },
+                        content = msg.content.ifBlank { "Stopped by user. Tap Retry or switch models to send again." },
                         meta = "Stopped by user"
                     )
                 } else msg
