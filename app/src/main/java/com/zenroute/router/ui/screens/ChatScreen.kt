@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -94,11 +95,23 @@ import com.zenroute.router.core.ChatSegment
 import com.zenroute.router.core.ChatSession
 import com.zenroute.router.core.ExtractedFile
 import com.zenroute.router.core.FileExportHelper
+import com.zenroute.router.core.InstalledSkill
 import com.zenroute.router.core.PickedAttachment
 import com.zenroute.router.core.ProviderSpec
 import com.zenroute.router.core.SavedChatMessage
+import com.zenroute.router.core.SkillCommand
+import com.zenroute.router.core.SkillCommandRouter
+import com.zenroute.router.core.SkillInstallRequest
+import com.zenroute.router.core.SkillInstaller
+import com.zenroute.router.core.SkillPromptComposer
+import com.zenroute.router.core.SkillReferenceDoc
+import com.zenroute.router.core.SkillTokenEstimator
+import com.zenroute.router.core.SlashAction
+import com.zenroute.router.core.UpstreamClient
 import com.zenroute.router.ui.components.MarkdownText
 import com.zenroute.router.ui.components.ModelPickerDialog
+import com.zenroute.router.ui.components.ProjectFilesSheet
+import com.zenroute.router.ui.components.SkillsManagerSheet
 import com.zenroute.router.ui.onboarding.TourAnchors
 import com.zenroute.router.ui.theme.ConcentricTokens
 import com.zenroute.router.ui.theme.ZenColors
@@ -120,9 +133,10 @@ import kotlin.math.abs
 private const val PLAYGROUND_SYSTEM_PROMPT =
     "You are a direct, helpful AI assistant. Reply directly to the user without narrating your internal thought process. " +
         "Use clean Markdown formatting (headings, bold, italics, bullet lists, tables). " +
-        "Whenever the user asks for code or any downloadable file (.py, .txt, .md, .html, .json, .csv, .java, .kt, or multi-file .zip), " +
-        "ALWAYS format each file as a fenced code block with the filename on the fence line like ```python:example.py or ```txt:notes.txt. " +
-        "NEVER output data:text/plain or percent-encoded download links."
+        "Whenever the user asks for code, a website, or downloadable files (.html, .css, .js, .tsx, .py, .kt, .java, .md, .json, or multi-file .zip), " +
+        "ALWAYS format each file as a fenced code block with its exact relative path on the fence line like ```html:index.html or ```css:css/motion.css or ```tsx:src/components/Hero.tsx so folder structure is preserved in ZIP exports. " +
+        "NEVER output data:text/plain or percent-encoded download links. " +
+        "ONLY when the user explicitly asks to install a GitHub skill/plugin or save rules as a ZenRoute skill, emit a fenced ```zenroute-skill-install JSON block with either {\"url\":\"https://github.com/owner/repo\",\"plug\":true} or {\"name\":\"skill-name\",\"description\":\"short desc\",\"rules\":\"concise rules\",\"plug\":true}."
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -138,6 +152,7 @@ fun ChatScreen(
     val providerStates by app.cooldownManager.states.collectAsState()
     val savedSessions by app.chatHistoryStore.sessions.collectAsState()
     val activeTasks by app.chatTaskManager.activeTasks.collectAsState()
+    val installedSkills by app.skillStore.skills.collectAsState()
 
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
@@ -145,8 +160,8 @@ fun ChatScreen(
         mutableStateOf(savedSessions.firstOrNull()?.id ?: UUID.randomUUID().toString())
     }
     var userInitializedSession by rememberSaveable { mutableStateOf(false) }
+    var pendingSkillIdsRaw by rememberSaveable { mutableStateOf("") }
 
-    // If history finishes loading asynchronously on cold start and user hasn't started typing yet, open most recent chat
     LaunchedEffect(savedSessions) {
         if (!userInitializedSession && savedSessions.isNotEmpty() && savedSessions.none { it.id == sessionId }) {
             sessionId = savedSessions.first().id
@@ -158,6 +173,24 @@ fun ChatScreen(
         savedSessions.firstOrNull { it.id == sessionId }
     }
     val bubbles = currentSession?.messages.orEmpty()
+
+    // Per-chat active skill IDs (automatically switch when switching chats; fresh New Chat = empty)
+    val activeSkillIds = remember(currentSession?.activeSkillIds, pendingSkillIdsRaw) {
+        if (currentSession != null) {
+            currentSession.activeSkillIds
+        } else {
+            pendingSkillIdsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        }
+    }
+    val activeSkills = remember(installedSkills, activeSkillIds) {
+        val byId = installedSkills.associateBy { it.id }
+        activeSkillIds.mapNotNull { byId[it] }
+    }
+
+    // Multi-turn project file collector for folder-preserving GitHub-ready ZIP export
+    val sessionProjectFiles = remember(bubbles) {
+        FileExportHelper.collectSessionProjectFiles(bubbles)
+    }
 
     val connectedStates = remember(providerStates) { providerStates.filter { it.hasKey } }
     val activeState = connectedStates.firstOrNull { it.spec.id == settings.selectedProviderId }
@@ -188,14 +221,24 @@ fun ChatScreen(
 
     var pickerProvider by remember { mutableStateOf<ProviderSpec?>(null) }
     var showHistorySheet by remember { mutableStateOf(false) }
+    var showSkillsSheet by remember { mutableStateOf(false) }
+    var showProjectFilesSheet by remember { mutableStateOf(false) }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
     var confirmClearAll by remember { mutableStateOf(false) }
 
     var draft by remember { mutableStateOf("") }
     var pendingAttachment by remember { mutableStateOf<PickedAttachment?>(null) }
     var isReadingAttachment by remember { mutableStateOf(false) }
+    var isInstallingSkill by remember { mutableStateOf(false) }
+    var isCompactingSkill by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     var lastTopBarRect by remember { mutableStateOf<Rect?>(null) }
+
+    val slashSuggestions = remember(draft, installedSkills, activeSkillIds) {
+        if (draft.startsWith("/")) {
+            SkillCommandRouter.getSuggestions(draft, installedSkills, activeSkillIds)
+        } else emptyList()
+    }
 
     val isNearBottom by remember {
         derivedStateOf {
@@ -215,6 +258,192 @@ fun ChatScreen(
                 val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
                 lastVisible < total - 1
             }
+        }
+    }
+
+    fun updateCurrentChatSkills(nextIds: List<String>) {
+        val clean = nextIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (currentSession != null) {
+            app.chatHistoryStore.setSessionSkills(
+                sessionId = sessionId,
+                skillIds = clean,
+                providerId = activeState?.spec?.id.orEmpty(),
+                modelId = activeModel
+            )
+        } else {
+            pendingSkillIdsRaw = clean.joinToString(",")
+        }
+    }
+
+    fun plugSkillToCurrentChat(skill: InstalledSkill) {
+        if (skill.id !in activeSkillIds) {
+            updateCurrentChatSkills(activeSkillIds + skill.id)
+        }
+    }
+
+    fun unplugSkillFromCurrentChat(skillId: String) {
+        updateCurrentChatSkills(activeSkillIds.filterNot { it == skillId })
+    }
+
+    fun unplugAllFromCurrentChat() {
+        updateCurrentChatSkills(emptyList())
+    }
+
+    fun uninstallSkillCompletely(skill: InstalledSkill) {
+        app.skillStore.deleteSkill(skill.id)
+        app.chatHistoryStore.removeSkillFromAllSessions(skill.id)
+        if (currentSession == null) {
+            val filtered = activeSkillIds.filterNot { it == skill.id }
+            pendingSkillIdsRaw = filtered.joinToString(",")
+        }
+    }
+
+    fun postLocalNotice(userCommand: String, markdown: String, updatedSkillIds: List<String> = activeSkillIds) {
+        userInitializedSession = true
+        app.chatHistoryStore.appendLocalNotice(
+            sessionId = sessionId,
+            userCommand = userCommand,
+            noticeMarkdown = markdown,
+            providerId = activeState?.spec?.id.orEmpty(),
+            modelId = activeModel,
+            activeSkillIds = updatedSkillIds
+        )
+        pendingSkillIdsRaw = ""
+    }
+
+    fun installGitHubSkill(url: String, autoPlug: Boolean, userCommandLine: String? = null) {
+        if (isInstallingSkill) return
+        isInstallingSkill = true
+        scope.launch {
+            val res = SkillInstaller.installFromGitHub(url)
+            isInstallingSkill = false
+            res.fold(
+                onSuccess = { fetched ->
+                    val saved = app.skillStore.saveSkill(fetched)
+                    val nextIds = if (autoPlug && saved.id !in activeSkillIds) activeSkillIds + saved.id else activeSkillIds
+                    if (autoPlug) updateCurrentChatSkills(nextIds)
+
+                    val tok = SkillTokenEstimator.format(saved.estimatedTokens)
+                    val cmdsText = if (saved.commands.isNotEmpty()) {
+                        "\n- **Commands:** " + saved.commands.joinToString(", ") { "`/${it.name}`" }
+                    } else ""
+                    val refsText = if (saved.references.isNotEmpty()) {
+                        "\n- **On-demand docs (`/ref ${saved.id} <doc>`):** ${saved.references.size} saved"
+                    } else ""
+                    val plugLine = if (autoPlug) {
+                        "Plugged into **this chat** (persists across model switches & 429 failover; new chats stay clean)."
+                    } else {
+                        "Run `/plug ${saved.id}` in any chat to activate it."
+                    }
+
+                    Toast.makeText(
+                        context,
+                        if (autoPlug) "Installed & plugged ${saved.name} ($tok)" else "Installed ${saved.name} ($tok)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+
+                    if (userCommandLine != null) {
+                        postLocalNotice(
+                            userCommand = userCommandLine,
+                            markdown = "### Installed ${saved.name} (`${saved.id}`)\n" +
+                                "- **Storage:** Private app memory (safe from Downloads cleanup)\n" +
+                                "- **Footprint:** `$tok` _(auto-compacted)_$cmdsText$refsText\n\n$plugLine",
+                            updatedSkillIds = nextIds
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Failed to install skill from GitHub."
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    if (userCommandLine != null) {
+                        postLocalNotice(
+                            userCommand = userCommandLine,
+                            markdown = "**Install failed:** $msg"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun installFromSkillRequest(req: SkillInstallRequest, autoPlug: Boolean) {
+        if (!req.url.isNullOrBlank()) {
+            installGitHubSkill(req.url, autoPlug, userCommandLine = "/install ${req.url}" + if (autoPlug) " --plug" else "")
+            return
+        }
+        val name = req.name ?: return
+        val rules = req.rules ?: return
+        val created = SkillInstaller.installFromInlineRules(
+            name = name,
+            description = req.description.orEmpty(),
+            rules = rules
+        )
+        val saved = app.skillStore.saveSkill(created)
+        val nextIds = if (autoPlug && saved.id !in activeSkillIds) activeSkillIds + saved.id else activeSkillIds
+        if (autoPlug) updateCurrentChatSkills(nextIds)
+        Toast.makeText(
+            context,
+            if (autoPlug) "Saved & plugged ${saved.name}" else "Saved ${saved.name} locally",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    fun compactSkillWithAi(skill: InstalledSkill, userCommandLine: String? = null) {
+        if (isCompactingSkill) return
+        val spec = activeState?.spec
+        if (spec == null || activeModel.isBlank()) {
+            Toast.makeText(context, "Add an API key first to AI-compact skills.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isCompactingSkill = true
+        Toast.makeText(context, "Compacting ${skill.name}...", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            val oldTokens = skill.estimatedTokens
+            val compactPrompt = listOf(
+                ChatMessage(
+                    "system",
+                    "You compress AI coding/design skill instructions to minimize tokens while preserving 100% of actionable rules, constraints, checklists, and quality bars. Output ONLY the tightened Markdown ruleset with zero preamble or commentary."
+                ),
+                ChatMessage(
+                    "user",
+                    "Compress this skill into a crisp, high-signal ruleset under ~45% of its current length without losing any technical or design rules:\n\n${skill.coreRules}"
+                )
+            )
+            val res = runCatching {
+                app.routerEngine.routeChat(
+                    requestedModel = activeModel,
+                    preferredProviderId = spec.id,
+                    messages = compactPrompt
+                )
+            }
+            isCompactingSkill = false
+            res.fold(
+                onSuccess = { routeRes ->
+                    val compactedText = routeRes.content.trim()
+                    if (compactedText.length >= 40) {
+                        val updated = app.skillStore.updateCoreRules(skill.id, compactedText, isCompacted = true)
+                        val newTokens = updated?.estimatedTokens ?: SkillTokenEstimator.estimate(compactedText)
+                        val msg = "Compacted ${skill.name}: ${SkillTokenEstimator.format(oldTokens)} → ${SkillTokenEstimator.format(newTokens)}"
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        if (userCommandLine != null) {
+                            postLocalNotice(
+                                userCommand = userCommandLine,
+                                markdown = "### Compacted ${skill.name} (`${skill.id}`)\n" +
+                                    "Reduced token footprint from `${SkillTokenEstimator.format(oldTokens)}` to **`${SkillTokenEstimator.format(newTokens)}`** and saved privately."
+                            )
+                        }
+                    } else {
+                        Toast.makeText(context, "Model returned too little text; kept original skill.", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onFailure = { err ->
+                    val readable = UpstreamClient.formatReadableError(err.message)
+                    Toast.makeText(context, "Compact failed: $readable", Toast.LENGTH_LONG).show()
+                    if (userCommandLine != null) {
+                        postLocalNotice(userCommand = userCommandLine, markdown = "**Compact failed:** $readable")
+                    }
+                }
+            )
         }
     }
 
@@ -245,9 +474,53 @@ fun ChatScreen(
         }
     }
 
+    val skillImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            isInstallingSkill = true
+            scope.launch(Dispatchers.IO) {
+                val readRes = FileExportHelper.readPickedAttachmentDetailed(context, uri)
+                withContext(Dispatchers.Main) {
+                    when (readRes) {
+                        is AttachmentReadResult.Success -> {
+                            val text = readRes.attachment.textContent
+                            if (text.isNullOrBlank()) {
+                                isInstallingSkill = false
+                                Toast.makeText(context, "Pick a .md, .txt, or .zip skill file.", Toast.LENGTH_LONG).show()
+                            } else {
+                                val installRes = SkillInstaller.installFromLocalFile(readRes.attachment.displayName, text)
+                                isInstallingSkill = false
+                                installRes.fold(
+                                    onSuccess = { parsedSkill ->
+                                        val saved = app.skillStore.saveSkill(parsedSkill)
+                                        plugSkillToCurrentChat(saved)
+                                        Toast.makeText(
+                                            context,
+                                            "Installed & plugged ${saved.name} (${SkillTokenEstimator.format(saved.estimatedTokens)})",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    onFailure = { e ->
+                                        Toast.makeText(context, e.message ?: "Import failed", Toast.LENGTH_LONG).show()
+                                    }
+                                )
+                            }
+                        }
+                        is AttachmentReadResult.Error -> {
+                            isInstallingSkill = false
+                            Toast.makeText(context, readRes.message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun startNewChat() {
         userInitializedSession = true
         sessionId = UUID.randomUUID().toString()
+        pendingSkillIdsRaw = ""
         pendingAttachment = null
         draft = ""
     }
@@ -255,6 +528,7 @@ fun ChatScreen(
     fun loadSession(session: ChatSession) {
         userInitializedSession = true
         sessionId = session.id
+        pendingSkillIdsRaw = ""
         pendingAttachment = null
         if (session.providerId.isNotBlank() && session.modelId.isNotBlank() &&
             !app.appPrefs.isModelBlocked(session.providerId, session.modelId)
@@ -267,13 +541,16 @@ fun ChatScreen(
     fun dispatchPrompt(
         promptText: String,
         attached: PickedAttachment?,
-        historyToInclude: List<SavedChatMessage>
+        historyToInclude: List<SavedChatMessage>,
+        oneTurnCommand: Pair<InstalledSkill, SkillCommand>? = null,
+        oneTurnReference: Pair<InstalledSkill, SkillReferenceDoc>? = null,
+        displayOverride: String? = null
     ) {
         val spec = activeState?.spec ?: return
         if (activeModel.isBlank()) return
         userInitializedSession = true
 
-        val displayContent = promptText.ifBlank {
+        val displayContent = displayOverride ?: promptText.ifBlank {
             when {
                 attached?.isImage == true -> "Analyze this image."
                 attached != null -> "Analyze this attached file completely."
@@ -282,18 +559,29 @@ fun ChatScreen(
         }
         if (displayContent.isBlank()) return
 
-        // Preserve attached file context from earlier turns via apiContextText
-        val apiMessages = ArrayList<ChatMessage>()
-        apiMessages.add(ChatMessage("system", PLAYGROUND_SYSTEM_PROMPT))
-        historyToInclude.takeLast(12).forEach { msg ->
-            val contentForApi = msg.apiContextText.ifBlank { msg.content }
-            if (contentForApi.isNotBlank()) {
-                apiMessages.add(ChatMessage(msg.role, contentForApi))
-            }
-        }
+        val composedSystem = SkillPromptComposer.composeSystemPrompt(
+            basePrompt = PLAYGROUND_SYSTEM_PROMPT,
+            activeSkills = activeSkills,
+            oneTurnCommand = oneTurnCommand,
+            oneTurnReference = oneTurnReference
+        )
 
+        val apiMessages = ArrayList<ChatMessage>()
+        apiMessages.add(ChatMessage("system", composedSystem))
+
+        historyToInclude
+            .filterNot { it.isLocalNotice }
+            .takeLast(12)
+            .forEach { msg ->
+                val contentForApi = msg.apiContextText.ifBlank { msg.content }
+                if (contentForApi.isNotBlank()) {
+                    apiMessages.add(ChatMessage(msg.role, contentForApi))
+                }
+            }
+
+        val effectivePrompt = promptText.ifBlank { displayContent }
         val finalUserText = buildString {
-            append(displayContent)
+            append(effectivePrompt)
             if (attached != null && !attached.isImage && !attached.isBinaryFile && !attached.textContent.isNullOrBlank()) {
                 append("\n\n")
                 append(attached.textContent)
@@ -331,11 +619,137 @@ fun ChatScreen(
             displayUserText = displayContent,
             attachmentSummary = attachmentSummary,
             apiMessages = apiMessages,
-            apiContextText = if (finalUserText != displayContent) finalUserText else ""
+            apiContextText = if (finalUserText != displayContent) finalUserText else "",
+            activeSkillIds = activeSkillIds
+        )
+        pendingSkillIdsRaw = ""
+    }
+
+    fun submitComposer() {
+        val promptText = draft.trim()
+        val attached = pendingAttachment
+        if (promptText.isBlank() && attached == null) return
+
+        if (promptText.startsWith("/")) {
+            var nextSkillsSnapshot = activeSkillIds
+            val action = SkillCommandRouter.handle(
+                rawInput = promptText,
+                hasAttachedFile = attached != null,
+                activeSkillIds = activeSkillIds,
+                skillStore = app.skillStore,
+                onPlugSkill = { skill ->
+                    nextSkillsSnapshot = (activeSkillIds + skill.id).distinct()
+                    plugSkillToCurrentChat(skill)
+                },
+                onUnplugSkill = { id ->
+                    nextSkillsSnapshot = activeSkillIds.filterNot { it == id }
+                    unplugSkillFromCurrentChat(id)
+                },
+                onUnplugAll = {
+                    nextSkillsSnapshot = emptyList()
+                    unplugAllFromCurrentChat()
+                },
+                onUninstallSkill = { skill ->
+                    nextSkillsSnapshot = activeSkillIds.filterNot { it == skill.id }
+                    uninstallSkillCompletely(skill)
+                }
+            )
+
+            when (action) {
+                is SlashAction.LocalNotice -> {
+                    draft = ""
+                    action.toast?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+                    postLocalNotice(action.userLine, action.markdown, updatedSkillIds = nextSkillsSnapshot)
+                    return
+                }
+                is SlashAction.InstallGitHub -> {
+                    draft = ""
+                    installGitHubSkill(action.url, action.autoPlug, userCommandLine = action.userLine)
+                    return
+                }
+                is SlashAction.InstallAttachedFile -> {
+                    draft = ""
+                    pendingAttachment = null
+                    val text = attached?.textContent
+                    if (text.isNullOrBlank()) {
+                        postLocalNotice(action.userLine, "Attach a `.md`, `.txt`, or `.zip` skill file first, then run `/install`.")
+                    } else {
+                        val res = SkillInstaller.installFromLocalFile(attached.displayName, text)
+                        res.fold(
+                            onSuccess = { parsed ->
+                                val saved = app.skillStore.saveSkill(parsed)
+                                val updatedIds = if (action.autoPlug) (activeSkillIds + saved.id).distinct() else activeSkillIds
+                                if (action.autoPlug) updateCurrentChatSkills(updatedIds)
+                                val tok = SkillTokenEstimator.format(saved.estimatedTokens)
+                                postLocalNotice(
+                                    action.userLine,
+                                    "### Imported ${saved.name} (`${saved.id}`)\n" +
+                                        "Saved privately inside app storage (`$tok`). " +
+                                        if (action.autoPlug) "Plugged into this chat." else "Run `/plug ${saved.id}` to activate here.",
+                                    updatedSkillIds = updatedIds
+                                )
+                            },
+                            onFailure = { err ->
+                                postLocalNotice(action.userLine, "**Import failed:** ${err.message ?: "Invalid skill file"}")
+                            }
+                        )
+                    }
+                    return
+                }
+                is SlashAction.CompactSkill -> {
+                    draft = ""
+                    compactSkillWithAi(action.skill, userCommandLine = action.userLine)
+                    return
+                }
+                is SlashAction.RunPluginCommand -> {
+                    if (activeState == null || activeModel.isBlank()) {
+                        Toast.makeText(context, "Add an API key in Keys first to run /${action.command.name}", Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    draft = ""
+                    pendingAttachment = null
+                    val promptBody = action.userArgs.ifBlank {
+                        "Execute /${action.command.name} on the current conversation context."
+                    }
+                    dispatchPrompt(
+                        promptText = promptBody,
+                        attached = attached,
+                        historyToInclude = bubbles,
+                        oneTurnCommand = action.skill to action.command,
+                        displayOverride = action.userLine
+                    )
+                    return
+                }
+                is SlashAction.RunWithReference -> {
+                    if (activeState == null || activeModel.isBlank()) {
+                        Toast.makeText(context, "Add an API key in Keys first to use /ref", Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    draft = ""
+                    pendingAttachment = null
+                    dispatchPrompt(
+                        promptText = action.userArgs,
+                        attached = attached,
+                        historyToInclude = bubbles,
+                        oneTurnReference = action.skill to action.refDoc,
+                        displayOverride = action.userLine
+                    )
+                    return
+                }
+                SlashAction.NotACommand -> Unit
+            }
+        }
+
+        if (activeState == null || activeModel.isBlank()) return
+        draft = ""
+        pendingAttachment = null
+        dispatchPrompt(
+            promptText = promptText,
+            attached = attached,
+            historyToInclude = bubbles
         )
     }
 
-    // Sticky-bottom auto-scroll when messages arrive or stream, pausing cleanly if user scrolls up
     val lastBubbleLength = bubbles.lastOrNull()?.content?.length ?: 0
     LaunchedEffect(bubbles.size, sessionId) {
         if (bubbles.isNotEmpty()) {
@@ -369,7 +783,6 @@ fun ChatScreen(
             .imePadding()
             .padding(bottom = if (isImeVisible) 6.dp else 96.dp)
     ) {
-        // Streamlined 2-Row Liquid Glass Header
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -391,13 +804,12 @@ fun ChatScreen(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // History pill (42dp ergonomic height)
                 Box(
                     modifier = Modifier
-                        .heightIn(min = 42.dp)
+                        .heightIn(min = 40.dp)
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(
                             if (otherRunningTasks.isNotEmpty()) ZenColors.AccentAmberContainer
@@ -410,7 +822,7 @@ fun ChatScreen(
                             RoundedCornerShape(ConcentricTokens.ChipRadius)
                         )
                         .tactilePress { showHistorySheet = true }
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -421,11 +833,11 @@ fun ChatScreen(
                             imageVector = ZenIcons.History,
                             contentDescription = "Chat History",
                             tint = if (otherRunningTasks.isNotEmpty()) ZenColors.AccentAmber else ZenColors.TextPrimary,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = if (otherRunningTasks.isNotEmpty())
-                                "${savedSessions.size} • ${otherRunningTasks.size} live"
+                                "${savedSessions.size} • ${otherRunningTasks.size}"
                             else "${savedSessions.size}",
                             style = ZenType.MonoBadge.copy(
                                 color = if (otherRunningTasks.isNotEmpty()) ZenColors.AccentAmber else ZenColors.TextPrimary
@@ -434,18 +846,17 @@ fun ChatScreen(
                     }
                 }
 
-                // Centered Model & Chat Subtitle Pill
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 42.dp)
+                        .heightIn(min = 40.dp)
                         .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .background(ZenColors.SurfaceCard)
                         .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
                         .tactilePress(enabled = activeState != null) {
                             activeState?.let { pickerProvider = it.spec }
                         }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -456,7 +867,7 @@ fun ChatScreen(
                         Text(
                             text = if (activeModel.isNotBlank()) activeModel.substringAfterLast('/')
                             else "Add a free key",
-                            style = ZenType.CardTitle.copy(fontSize = 13.5.sp),
+                            style = ZenType.CardTitle.copy(fontSize = 13.sp),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -474,16 +885,49 @@ fun ChatScreen(
                         contentDescription = "Pick Model",
                         tint = ZenColors.TextSecondary,
                         modifier = Modifier
-                            .padding(start = 4.dp)
-                            .size(15.dp)
+                            .padding(start = 3.dp)
+                            .size(14.dp)
                     )
                 }
 
-                // Rename + New Chat buttons (42dp ergonomic circular targets)
+                // Local Skills Manager Button
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (activeSkills.isNotEmpty()) ZenColors.AccentMintContainer else ZenColors.SurfaceCard
+                        )
+                        .border(
+                            1.dp,
+                            if (activeSkills.isNotEmpty()) ZenColors.AccentMint.copy(alpha = 0.55f) else ZenColors.HairlineMid,
+                            CircleShape
+                        )
+                        .tactilePress { showSkillsSheet = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = ZenIcons.Spark,
+                        contentDescription = "Local Skills & Plugins",
+                        tint = if (activeSkills.isNotEmpty()) ZenColors.AccentMint else ZenColors.TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    if (activeSkills.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(x = (-5).dp, y = 5.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(ZenColors.AccentMint)
+                        )
+                    }
+                }
+
                 if (currentSession != null) {
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
                             .background(ZenColors.SurfaceCard)
                             .border(1.dp, ZenColors.HairlineMid, CircleShape)
@@ -494,14 +938,14 @@ fun ChatScreen(
                             imageVector = ZenIcons.Edit,
                             contentDescription = "Rename Chat",
                             tint = ZenColors.TextSecondary,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                     }
                 }
 
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
                         .background(ZenColors.AccentMintContainer)
                         .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), CircleShape)
@@ -512,12 +956,11 @@ fun ChatScreen(
                         imageVector = ZenIcons.Plus,
                         contentDescription = "New Chat",
                         tint = ZenColors.AccentMint,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
             }
 
-            // Compact Favorites (FavoriteGold) + Providers Strip (ergonomic 36dp+ chips)
             if (validFavorites.isNotEmpty() || connectedStates.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -530,7 +973,7 @@ fun ChatScreen(
                         val isBusyOther = "${fav.providerId}::${fav.modelId}" in busyModelKeysOther
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 36.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                                 .background(
                                     if (isCurrent) ZenExtendedColors.FavoriteGoldContainer
@@ -545,7 +988,7 @@ fun ChatScreen(
                                 .tactilePress {
                                     app.appPrefs.setActiveSelection(fav.providerId, fav.modelId)
                                 }
-                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -553,7 +996,7 @@ fun ChatScreen(
                                 imageVector = ZenIcons.StarFilled,
                                 contentDescription = null,
                                 tint = ZenExtendedColors.FavoriteGold,
-                                modifier = Modifier.size(12.dp)
+                                modifier = Modifier.size(11.dp)
                             )
                             Text(
                                 text = fav.modelId.substringAfterLast('/'),
@@ -579,7 +1022,7 @@ fun ChatScreen(
                         val provHasBusy = otherRunningTasks.any { it.providerId == st.spec.id }
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 36.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
                                 .background(if (active) accent.copy(alpha = 0.16f) else ZenColors.SurfaceLowest)
                                 .border(
@@ -595,7 +1038,7 @@ fun ChatScreen(
                                         ?: allowedModels.firstOrNull().orEmpty()
                                     app.appPrefs.setActiveSelection(st.spec.id, pick)
                                 }
-                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -615,9 +1058,101 @@ fun ChatScreen(
                     }
                 }
             }
+
+            if (activeSkills.isNotEmpty() || sessionProjectFiles.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    activeSkills.forEach { skill ->
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 30.dp)
+                                .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                .background(ZenColors.AccentMintContainer)
+                                .border(
+                                    1.dp,
+                                    ZenColors.AccentMint.copy(alpha = 0.4f),
+                                    RoundedCornerShape(ConcentricTokens.ChipRadius)
+                                )
+                                .tactilePress { showSkillsSheet = true }
+                                .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = ZenIcons.Spark,
+                                contentDescription = null,
+                                tint = ZenColors.AccentMint,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Text(
+                                text = "${skill.id} • ${SkillTokenEstimator.format(skill.estimatedTokens)}",
+                                style = ZenType.MonoBadge.copy(
+                                    fontSize = 11.sp,
+                                    color = ZenColors.AccentMint
+                                ),
+                                maxLines = 1
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .tactilePress {
+                                        unplugSkillFromCurrentChat(skill.id)
+                                        Toast.makeText(context, "Unplugged ${skill.name}", Toast.LENGTH_SHORT).show()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = ZenIcons.Close,
+                                    contentDescription = "Unplug ${skill.name}",
+                                    tint = ZenColors.AccentMint.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (sessionProjectFiles.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 30.dp)
+                                .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                                .background(ZenExtendedColors.AccentBlueContainer)
+                                .border(
+                                    1.dp,
+                                    ZenColors.AccentBlue.copy(alpha = 0.45f),
+                                    RoundedCornerShape(ConcentricTokens.ChipRadius)
+                                )
+                                .tactilePress { showProjectFilesSheet = true }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = ZenExtendedIcons.FileCode,
+                                contentDescription = null,
+                                tint = ZenColors.AccentBlue,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = "Project ZIP (${sessionProjectFiles.size})",
+                                style = ZenType.MonoBadge.copy(
+                                    fontSize = 11.sp,
+                                    color = ZenColors.AccentBlue
+                                ),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
         }
 
-        // Full-Width Chat Reading Area + Floating Scroll-to-Bottom FAB
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -632,14 +1167,14 @@ fun ChatScreen(
                     top = 12.dp,
                     bottom = 24.dp
                 ),
-                verticalArrangement = Arrangement.spacedBy(22.dp)
+                verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
                 if (bubbles.isEmpty()) {
                     item {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 44.dp, bottom = 16.dp),
+                                .padding(top = 40.dp, bottom = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
@@ -653,7 +1188,7 @@ fun ChatScreen(
                                 style = ZenType.SectionTitle.copy(color = ZenColors.TextSecondary)
                             )
                             Text(
-                                text = "Attach code, Office docs, ZIPs, or images with persistent multi-turn context, background streaming, and direct file exports.",
+                                text = "Type / to install or plug local GitHub skills per chat (0 tokens), switch models mid-chat without losing plugins, and export multi-folder websites as .ZIP.",
                                 style = ZenType.Body,
                                 modifier = Modifier.padding(top = 4.dp)
                             )
@@ -670,12 +1205,26 @@ fun ChatScreen(
                         ) {
                             Column(
                                 modifier = Modifier
-                                    .fillMaxWidth(0.84f)
+                                    .fillMaxWidth(if (bubble.isLocalNotice) 0.78f else 0.84f)
                                     .clip(userBubbleShape)
-                                    .background(ZenExtendedColors.SurfaceUserBubble)
-                                    .border(1.dp, userBubbleBorder, userBubbleShape)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    .background(
+                                        if (bubble.isLocalNotice) ZenColors.SurfaceCard
+                                        else ZenExtendedColors.SurfaceUserBubble
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (bubble.isLocalNotice) {
+                                            Brush.verticalGradient(
+                                                listOf(
+                                                    ZenColors.AccentMint.copy(alpha = 0.45f),
+                                                    ZenColors.AccentMint.copy(alpha = 0.14f)
+                                                )
+                                            )
+                                        } else userBubbleBorder,
+                                        userBubbleShape
+                                    )
+                                    .padding(horizontal = 15.dp, vertical = 11.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 if (bubble.attachmentSummary.isNotBlank()) {
                                     Row(
@@ -698,9 +1247,38 @@ fun ChatScreen(
                                 }
                                 Text(
                                     text = bubble.content,
-                                    style = ZenExtendedType.ChatUserBody
+                                    style = if (bubble.isLocalNotice) {
+                                        ZenType.MonoBadge.copy(fontSize = 13.sp, color = ZenColors.AccentMint)
+                                    } else ZenExtendedType.ChatUserBody
                                 )
                             }
+                        }
+                    } else if (bubble.isLocalNotice) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                                .background(ZenColors.SurfaceCard)
+                                .border(1.dp, ZenColors.HairlineMid, RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = ZenIcons.Spark,
+                                    contentDescription = null,
+                                    tint = ZenColors.AccentMint,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "ZENROUTE LOCAL • 0 TOKENS",
+                                    style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
+                                )
+                            }
+                            MarkdownText(markdown = bubble.content)
                         }
                     } else {
                         val bubbleIndex = bubbles.indexOfFirst { it.id == bubble.id }
@@ -708,7 +1286,8 @@ fun ChatScreen(
 
                         AssistantFullWidthMessage(
                             bubble = bubble,
-                            canRetry = !isCurrentSessionSending && precedingUserMsg?.role == "user",
+                            canRetry = !isCurrentSessionSending && precedingUserMsg?.role == "user" && !precedingUserMsg.isLocalNotice,
+                            isInstallingSkill = isInstallingSkill,
                             onRetry = {
                                 if (precedingUserMsg != null) {
                                     val priorHistory = if (bubbleIndex >= 2) bubbles.subList(0, bubbleIndex - 1) else emptyList()
@@ -739,7 +1318,7 @@ fun ChatScreen(
                             onCopyFile = { file ->
                                 file.textPreview?.let {
                                     clipboard.setText(AnnotatedString(it))
-                                    Toast.makeText(context, "Copied ${file.filename}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Copied ${file.relativePath}", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             onDownloadFile = { file ->
@@ -757,7 +1336,7 @@ fun ChatScreen(
                             },
                             onDownloadZip = { files ->
                                 val zipBytes = FileExportHelper.bundleAsZip(files)
-                                val zipName = "zenroute_bundle_${System.currentTimeMillis() % 10000}.zip"
+                                val zipName = "zenroute_project_${System.currentTimeMillis() % 10000}.zip"
                                 val res = FileExportHelper.saveToDownloads(
                                     context, zipName, "application/zip", zipBytes
                                 )
@@ -766,13 +1345,15 @@ fun ChatScreen(
                                     res.fold({ "Saved ZIP: $it" }, { it.message ?: "ZIP failed" }),
                                     Toast.LENGTH_LONG
                                 ).show()
+                            },
+                            onInstallSkillRequest = { req, autoPlug ->
+                                installFromSkillRequest(req, autoPlug)
                             }
                         )
                     }
                 }
             }
 
-            // Floating Scroll-to-Bottom FAB (44dp ergonomic target)
             androidx.compose.animation.AnimatedVisibility(
                 visible = showScrollDown,
                 enter = fadeIn() + scaleIn(),
@@ -804,8 +1385,51 @@ fun ChatScreen(
             }
         }
 
-        // Loading attachment banner with circular progress indicator
-        if (isReadingAttachment) {
+        if (slashSuggestions.isNotEmpty() && !isCurrentSessionSending) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                    .background(ZenColors.SurfaceSheet)
+                    .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+                    .padding(vertical = 4.dp)
+            ) {
+                slashSuggestions.take(5).forEach { sug ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .tactilePress { draft = sug.insertText }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = sug.label,
+                            style = ZenType.MonoBadge.copy(color = ZenColors.AccentMint),
+                            maxLines = 1
+                        )
+                        Text(
+                            text = sug.detail,
+                            style = ZenType.Body.copy(fontSize = 12.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = sug.badge,
+                            style = ZenType.MicroLabel.copy(
+                                fontSize = 10.sp,
+                                color = ZenColors.TextTertiary
+                            ),
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isInstallingSkill || isCompactingSkill || isReadingAttachment) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -827,7 +1451,11 @@ fun ChatScreen(
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
-                    text = "Reading attachment...",
+                    text = when {
+                        isInstallingSkill -> "Installing skill into private app storage..."
+                        isCompactingSkill -> "Compacting skill rules with AI..."
+                        else -> "Reading attachment..."
+                    },
                     style = ZenType.MonoBadge.copy(color = ZenColors.AccentMint)
                 )
             }
@@ -878,7 +1506,6 @@ fun ChatScreen(
             }
         }
 
-        // Liquid Glass Floating Pill Composer
         val composerBorderBrush = remember(isCurrentSessionSending) {
             if (isCurrentSessionSending) {
                 Brush.verticalGradient(
@@ -930,8 +1557,8 @@ fun ChatScreen(
                     Text(
                         text = when {
                             isCurrentSessionSending -> "Streaming — tap + for new chat or stop"
-                            activeModel.isNotBlank() -> "Ask ${activeModel.substringAfterLast('/')}..."
-                            else -> "Add a free API key in Keys first..."
+                            activeModel.isNotBlank() -> "Ask ${activeModel.substringAfterLast('/')} or type /..."
+                            else -> "Type /install or add an API key in Keys..."
                         },
                         style = ZenExtendedType.ComposerPlaceholder,
                         maxLines = 1,
@@ -968,10 +1595,12 @@ fun ChatScreen(
                     )
                 }
             } else {
-                val canSend = (draft.isNotBlank() || pendingAttachment != null) &&
+                val isZeroTokenCmd = SkillCommandRouter.isLocalZeroTokenCommand(draft)
+                val hasInput = draft.isNotBlank() || pendingAttachment != null
+                val canSend = hasInput &&
                     !isReadingAttachment &&
-                    activeState != null &&
-                    activeModel.isNotBlank()
+                    !isInstallingSkill &&
+                    (isZeroTokenCmd || (activeState != null && activeModel.isNotBlank()))
 
                 Box(
                     modifier = Modifier
@@ -979,15 +1608,7 @@ fun ChatScreen(
                         .clip(CircleShape)
                         .background(if (canSend) ZenColors.AccentMint else ZenExtendedColors.SurfaceDisabledButton)
                         .tactilePress(enabled = canSend, confirmHaptic = true) {
-                            val promptText = draft.trim()
-                            val attached = pendingAttachment
-                            draft = ""
-                            pendingAttachment = null
-                            dispatchPrompt(
-                                promptText = promptText,
-                                attached = attached,
-                                historyToInclude = bubbles
-                            )
+                            submitComposer()
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -1002,7 +1623,6 @@ fun ChatScreen(
         }
     }
 
-    // Model Picker Bottom Sheet
     pickerProvider?.let { spec ->
         ModelPickerDialog(
             app = app,
@@ -1016,7 +1636,73 @@ fun ChatScreen(
         )
     }
 
-    // Chat History Bottom Sheet
+    if (showSkillsSheet) {
+        SkillsManagerSheet(
+            installedSkills = installedSkills,
+            activeSkillIds = activeSkillIds,
+            isInstalling = isInstallingSkill,
+            isCompacting = isCompactingSkill,
+            canCompactWithAi = activeState != null && activeModel.isNotBlank(),
+            onInstallGitHubUrl = { url, autoPlug ->
+                installGitHubSkill(url, autoPlug, userCommandLine = null)
+            },
+            onImportLocalFile = {
+                skillImportLauncher.launch(arrayOf("*/*"))
+            },
+            onTogglePlug = { skill ->
+                if (skill.id in activeSkillIds) {
+                    unplugSkillFromCurrentChat(skill.id)
+                    Toast.makeText(context, "Unplugged ${skill.name} from this chat", Toast.LENGTH_SHORT).show()
+                } else {
+                    plugSkillToCurrentChat(skill)
+                    Toast.makeText(context, "Plugged ${skill.name} into this chat", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onCompactSkill = { skill ->
+                compactSkillWithAi(skill, userCommandLine = null)
+            },
+            onInsertCommand = { cmd ->
+                draft = cmd
+            },
+            onUninstallSkill = { skill ->
+                uninstallSkillCompletely(skill)
+                Toast.makeText(context, "Uninstalled ${skill.name}", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showSkillsSheet = false }
+        )
+    }
+
+    if (showProjectFilesSheet) {
+        ProjectFilesSheet(
+            files = sessionProjectFiles,
+            onDownloadZip = {
+                val zipBytes = FileExportHelper.bundleAsZip(sessionProjectFiles)
+                val slug = SkillTokenEstimator.slugify(currentSession?.title ?: "zenroute-project").take(28)
+                val zipName = "${slug}_project.zip"
+                val res = FileExportHelper.saveToDownloads(context, zipName, "application/zip", zipBytes)
+                Toast.makeText(
+                    context,
+                    res.fold({ "Saved Project ZIP: $it" }, { it.message ?: "ZIP export failed" }),
+                    Toast.LENGTH_LONG
+                ).show()
+            },
+            onShareZip = {
+                val zipBytes = FileExportHelper.bundleAsZip(sessionProjectFiles)
+                val slug = SkillTokenEstimator.slugify(currentSession?.title ?: "zenroute-project").take(28)
+                FileExportHelper.shareFile(context, "${slug}_project.zip", "application/zip", zipBytes)
+            },
+            onDownloadSingle = { file ->
+                val res = FileExportHelper.saveToDownloads(context, file.filename, file.mimeType, file.bytes)
+                Toast.makeText(
+                    context,
+                    res.fold({ "Saved: $it" }, { it.message ?: "Save failed" }),
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = { showProjectFilesSheet = false }
+        )
+    }
+
     if (showHistorySheet) {
         ChatHistorySheet(
             sessions = savedSessions,
@@ -1034,7 +1720,6 @@ fun ChatScreen(
         )
     }
 
-    // Rename Chat Dialog
     renamingSession?.let { target ->
         var newName by remember(target.id) { mutableStateOf(target.title) }
         AlertDialog(
@@ -1090,7 +1775,7 @@ fun ChatScreen(
             title = { Text("Clear all chats?", style = ZenType.SectionTitle) },
             text = {
                 Text(
-                    "This deletes all saved chat history from this device. Active background streams will be stopped.",
+                    "This deletes all saved chat history from this device. Installed local skills stay untouched in private storage.",
                     style = ZenType.Body
                 )
             },
@@ -1120,6 +1805,7 @@ fun ChatScreen(
 private fun AssistantFullWidthMessage(
     bubble: SavedChatMessage,
     canRetry: Boolean,
+    isInstallingSkill: Boolean,
     onRetry: () -> Unit,
     onSwitchModel: () -> Unit,
     onCopyAll: () -> Unit,
@@ -1127,7 +1813,8 @@ private fun AssistantFullWidthMessage(
     onCopyFile: (ExtractedFile) -> Unit,
     onDownloadFile: (ExtractedFile) -> Unit,
     onShareFile: (ExtractedFile) -> Unit,
-    onDownloadZip: (List<ExtractedFile>) -> Unit
+    onDownloadZip: (List<ExtractedFile>) -> Unit,
+    onInstallSkillRequest: (SkillInstallRequest, Boolean) -> Unit
 ) {
     val isLiveStatus = bubble.meta == "Routing..." || bubble.meta == "Thinking..." || bubble.meta == "Streaming..."
     val isError = bubble.meta == "Error"
@@ -1140,7 +1827,6 @@ private fun AssistantFullWidthMessage(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Collapsible Reasoning Accordion (if model emitted thinking tokens)
         if (bubble.thinking.isNotBlank()) {
             Column(
                 modifier = Modifier
@@ -1192,7 +1878,6 @@ private fun AssistantFullWidthMessage(
             }
         }
 
-        // Main Response Body, Live Indicator, or Actionable Error Card
         when {
             isError -> {
                 Column(
@@ -1249,6 +1934,12 @@ private fun AssistantFullWidthMessage(
                                     onDownload = { onDownloadFile(seg.file) },
                                     onShare = { onShareFile(seg.file) }
                                 )
+                                is ChatSegment.SkillInstallBlock -> SkillInstallActionCard(
+                                    request = seg.request,
+                                    isInstalling = isInstallingSkill,
+                                    onInstallAndPlug = { onInstallSkillRequest(seg.request, true) },
+                                    onInstallOnly = { onInstallSkillRequest(seg.request, false) }
+                                )
                             }
                         }
                     }
@@ -1281,7 +1972,6 @@ private fun AssistantFullWidthMessage(
             }
         }
 
-        // Metadata & Quick Action Row
         if (!isError) {
             Row(
                 modifier = Modifier
@@ -1333,6 +2023,87 @@ private fun AssistantFullWidthMessage(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkillInstallActionCard(
+    request: SkillInstallRequest,
+    isInstalling: Boolean,
+    onInstallAndPlug: () -> Unit,
+    onInstallOnly: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+            .background(ZenColors.SurfaceCard)
+            .border(1.dp, ZenColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(ConcentricTokens.HeroInnerRadius))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Icon(
+                imageVector = ZenIcons.Spark,
+                contentDescription = null,
+                tint = ZenColors.AccentMint,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = "INSTALL ZENROUTE SKILL (PRIVATE STORAGE)",
+                style = ZenType.MicroLabel.copy(color = ZenColors.AccentMint)
+            )
+        }
+
+        Text(
+            text = request.url ?: request.name ?: "Custom Skill",
+            style = ZenType.MonoBadge.copy(color = ZenColors.TextPrimary),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        if (!request.description.isNullOrBlank()) {
+            Text(
+                text = request.description,
+                style = ZenType.Body.copy(fontSize = 13.sp)
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                    .background(ZenColors.AccentMint)
+                    .tactilePress(enabled = !isInstalling, confirmHaptic = true, onClick = onInstallAndPlug)
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (isInstalling) "Installing..." else "Install & Plug Here",
+                    style = ZenType.MicroLabel.copy(color = ZenColors.VoidBlack)
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(ConcentricTokens.ChipRadius))
+                    .background(ZenColors.SurfaceCardHigh)
+                    .border(1.dp, ZenColors.HairlineTop, RoundedCornerShape(ConcentricTokens.ChipRadius))
+                    .tactilePress(enabled = !isInstalling, onClick = onInstallOnly)
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Install Only",
+                    style = ZenType.MicroLabel.copy(color = ZenColors.TextPrimary)
+                )
             }
         }
     }
@@ -1421,7 +2192,6 @@ private fun ExtractedFileCard(
             .background(ZenExtendedColors.SurfaceCodeBlock)
             .border(1.dp, ZenColors.HairlineMid, shape)
     ) {
-        // File header bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1443,7 +2213,7 @@ private fun ExtractedFileCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = file.filename,
+                        text = file.relativePath.ifBlank { file.filename },
                         style = ZenType.MonoBadge.copy(color = ZenColors.TextPrimary),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1636,6 +2406,9 @@ private fun ChatHistorySheet(
                     items(sessions, key = { it.id }) { sess ->
                         val isActive = sess.id == activeSessionId
                         val isRunning = sess.id in activeTaskIds
+                        val skillLabel = if (sess.activeSkillIds.isNotEmpty()) {
+                            " • ${sess.activeSkillIds.joinToString(",")}"
+                        } else ""
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1680,6 +2453,7 @@ private fun ChatHistorySheet(
                                 }
                                 Text(
                                     text = "${sess.messages.size} msgs • ${timeFmt.format(Date(sess.updatedAtMs))}" +
+                                        skillLabel +
                                         if (isRunning) " • Streaming" else "",
                                     style = ZenType.MonoBadge.copy(color = ZenColors.TextTertiary),
                                     maxLines = 1,
