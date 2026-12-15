@@ -64,9 +64,10 @@ object SkillInstaller {
             val target = parseGitHubTarget(cleaned)
                 ?: error("Unsupported URL. Use https://github.com/owner/repo, owner/repo, or a direct raw GitHub .md link.")
 
-            if (target.isSingleFile && !target.directRawUrl.isNullOrBlank()) {
-                val rawText = httpGetText(target.directRawUrl)
-                    ?: error("Could not download file from ${target.directRawUrl}")
+            val directUrl = target.directRawUrl
+            if (target.isSingleFile && !directUrl.isNullOrBlank()) {
+                val rawText = httpGetText(directUrl)
+                    ?: error("Could not download file from $directUrl")
                 return@runCatching buildSingleFileSkill(
                     rawText = rawText,
                     fallbackName = target.subPath.substringAfterLast('/').substringBeforeLast('.').ifBlank { target.repo },
@@ -78,7 +79,7 @@ object SkillInstaller {
             // 1. Resolve default branch & repo description (gracefully handles GitHub API rate limits)
             val repoMeta = fetchRepoMetadata(target.owner, target.repo)
             val branchCandidates = buildList {
-                if (!target.branch.isNullOrBlank()) add(target.branch)
+                target.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
                 repoMeta?.first?.takeIf { it.isNotBlank() }?.let { if (it !in this) add(it) }
                 if ("main" !in this) add("main")
                 if ("master" !in this) add("master")
@@ -578,7 +579,7 @@ object SkillInstaller {
             githubApi = true
         ) ?: return null
         return runCatching {
-            val arr = JSONObject(raw).optJSONArray("tree") ?: return null
+            val arr = JSONObject(raw).optJSONArray("tree") ?: return@runCatching null
             buildList {
                 for (i in 0 until arr.length()) {
                     val item = arr.getJSONObject(i)
