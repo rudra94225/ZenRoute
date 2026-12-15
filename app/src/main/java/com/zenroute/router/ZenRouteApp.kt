@@ -11,6 +11,7 @@ import com.zenroute.router.core.KeyVault
 import com.zenroute.router.core.LocalProxyServer
 import com.zenroute.router.core.ProviderRegistry
 import com.zenroute.router.core.RouterEngine
+import com.zenroute.router.core.SkillStore
 
 class ZenRouteApp : Application() {
 
@@ -30,6 +31,8 @@ class ZenRouteApp : Application() {
         private set
     lateinit var chatTaskManager: ChatTaskManager
         private set
+    lateinit var skillStore: SkillStore
+        private set
     lateinit var graphicsTier: GraphicsTier
         private set
 
@@ -44,5 +47,6 @@ class ZenRouteApp : Application() {
         proxyServer = LocalProxyServer(routerEngine, keyVault)
         chatHistoryStore = ChatHistoryStore(this)
         chatTaskManager = ChatTaskManager(appPrefs, routerEngine, chatHistoryStore)
+        skillStore = SkillStore(this)
     }
 }
