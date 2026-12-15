@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.core.content.FileProvider
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -27,12 +28,22 @@ data class ExtractedFile(
     val mimeType: String,
     val bytes: ByteArray,
     val textPreview: String?,
-    val isImage: Boolean = false
+    val isImage: Boolean = false,
+    val relativePath: String = filename
+)
+
+data class SkillInstallRequest(
+    val url: String? = null,
+    val name: String? = null,
+    val description: String? = null,
+    val rules: String? = null,
+    val autoPlug: Boolean = true
 )
 
 sealed class ChatSegment {
     data class TextBlock(val text: String) : ChatSegment()
     data class FileBlock(val file: ExtractedFile) : ChatSegment()
+    data class SkillInstallBlock(val request: SkillInstallRequest) : ChatSegment()
 }
 
 data class ParsedMessage(
@@ -58,7 +69,7 @@ sealed class AttachmentReadResult {
 
 object ChatFileParser {
 
-    private val CODE_FENCE_REGEX = Regex("```([a-zA-Z0-9_./+\\-:]*)\\s*\\n([\\s\\S]*?)```")
+    private val CODE_FENCE_REGEX = Regex("```([a-zA-Z0-9_./+\\-:]*)[^\\n]*\\n([\\s\\S]*?)```")
     private val DATA_LINK_REGEX = Regex("(!?)\\[([^\\]]{1,120})]\\((data:([^;,\\s)]+)(?:;([^,\\s)]+))?,([^\\s)]+))\\)")
 
     private val LANG_TO_EXT = mapOf(
@@ -66,22 +77,31 @@ object ChatFileParser {
         "kotlin" to "kt", "kt" to "kt",
         "java" to "java",
         "javascript" to "js", "js" to "js",
+        "jsx" to "jsx", "tsx" to "tsx",
         "typescript" to "ts", "ts" to "ts",
         "html" to "html", "xml" to "xml",
-        "css" to "css", "json" to "json",
+        "css" to "css", "scss" to "scss",
+        "json" to "json",
         "markdown" to "md", "md" to "md",
         "txt" to "txt", "text" to "txt", "plaintext" to "txt",
         "csv" to "csv", "sql" to "sql",
         "bash" to "sh", "sh" to "sh", "shell" to "sh",
         "c" to "c", "cpp" to "cpp", "c++" to "cpp",
         "yaml" to "yml", "yml" to "yml",
+        "toml" to "toml",
+        "svg" to "svg",
         "gradle" to "gradle"
     )
 
     fun parse(rawContent: String): ParsedMessage {
         if (rawContent.isBlank()) return ParsedMessage(emptyList(), emptyList())
 
-        data class SpanMatch(val start: Int, val end: Int, val file: ExtractedFile)
+        data class SpanMatch(
+            val start: Int,
+            val end: Int,
+            val file: ExtractedFile? = null,
+            val skillRequest: SkillInstallRequest? = null
+        )
         val matches = ArrayList<SpanMatch>()
         var fileCounter = 1
 
@@ -112,7 +132,8 @@ object ChatFileParser {
                             mimeType = mime,
                             bytes = bytes,
                             textPreview = preview,
-                            isImage = isImg
+                            isImage = isImg,
+                            relativePath = inferredName
                         )
                     )
                 )
@@ -128,7 +149,17 @@ object ChatFileParser {
             val body = m.groupValues[2].trimEnd()
             if (body.isBlank()) return@forEach
 
-            val (filename, ext) = resolveCodeBlockFilename(header, body, fileCounter++)
+            if (header.equals("zenroute-skill-install", ignoreCase = true) ||
+                header.equals("zenroute-skill", ignoreCase = true)
+            ) {
+                val parsedReq = parseSkillInstallJson(body)
+                if (parsedReq != null) {
+                    matches.add(SpanMatch(start = start, end = end, skillRequest = parsedReq))
+                    return@forEach
+                }
+            }
+
+            val (filename, relPath, ext) = resolveCodeBlockPath(header, body, fileCounter++)
             val mime = mimeFromExt(ext)
             matches.add(
                 SpanMatch(
@@ -140,7 +171,8 @@ object ChatFileParser {
                         mimeType = mime,
                         bytes = body.toByteArray(Charsets.UTF_8),
                         textPreview = body,
-                        isImage = false
+                        isImage = false,
+                        relativePath = relPath
                     )
                 )
             )
@@ -156,8 +188,12 @@ object ChatFileParser {
                 val txt = rawContent.substring(cursor, sp.start).trim()
                 if (txt.isNotEmpty()) segments.add(ChatSegment.TextBlock(txt))
             }
-            segments.add(ChatSegment.FileBlock(sp.file))
-            allFiles.add(sp.file)
+            if (sp.skillRequest != null) {
+                segments.add(ChatSegment.SkillInstallBlock(sp.skillRequest))
+            } else if (sp.file != null) {
+                segments.add(ChatSegment.FileBlock(sp.file))
+                allFiles.add(sp.file)
+            }
             cursor = sp.end
         }
         if (cursor < rawContent.length) {
@@ -168,6 +204,19 @@ object ChatFileParser {
             segments.add(ChatSegment.TextBlock(rawContent))
         }
         return ParsedMessage(segments, allFiles)
+    }
+
+    private fun parseSkillInstallJson(body: String): SkillInstallRequest? {
+        return runCatching {
+            val obj = JSONObject(body.trim())
+            val url = obj.optString("url", "").trim().takeIf { it.isNotBlank() }
+            val name = obj.optString("name", "").trim().takeIf { it.isNotBlank() }
+            val desc = obj.optString("description", "").trim().takeIf { it.isNotBlank() }
+            val rules = obj.optString("rules", "").trim().takeIf { it.isNotBlank() }
+            val autoPlug = obj.optBoolean("plug", true)
+            if (url == null && (name == null || rules == null)) null
+            else SkillInstallRequest(url = url, name = name, description = desc, rules = rules, autoPlug = autoPlug)
+        }.getOrNull()
     }
 
     private fun decodeDataPayload(payload: String, isBase64: Boolean): ByteArray {
@@ -183,28 +232,50 @@ object ChatFileParser {
         }
     }
 
-    private fun resolveCodeBlockFilename(header: String, body: String, idx: Int): Pair<String, String> {
+    private fun resolveCodeBlockPath(header: String, body: String, idx: Int): Triple<String, String, String> {
         if (header.contains(':')) {
             val langPart = header.substringBefore(':').lowercase()
-            val namePart = header.substringAfter(':').trim()
-            val ext = namePart.substringAfterLast('.', LANG_TO_EXT[langPart] ?: "txt").lowercase()
-            val clean = sanitizeFilename(namePart, ext, "file_$idx.$ext")
-            return clean to ext
+            val pathPart = header.substringAfter(':').trim()
+            val ext = pathPart.substringAfterLast('/', pathPart)
+                .substringAfterLast('.', LANG_TO_EXT[langPart] ?: "txt").lowercase()
+            val cleanRel = sanitizeRelativePath(pathPart, ext, "file_$idx.$ext")
+            val baseName = cleanRel.substringAfterLast('/')
+            return Triple(baseName, cleanRel, ext)
         }
         if (header.contains('.') && !header.startsWith(".")) {
-            val ext = header.substringAfterLast('.').lowercase()
-            val clean = sanitizeFilename(header, ext, "file_$idx.$ext")
-            return clean to ext
+            val ext = header.substringAfterLast('/', header).substringAfterLast('.').lowercase()
+            val cleanRel = sanitizeRelativePath(header, ext, "file_$idx.$ext")
+            val baseName = cleanRel.substringAfterLast('/')
+            return Triple(baseName, cleanRel, ext)
         }
         val firstLine = body.lineSequence().firstOrNull()?.trim().orEmpty()
-        val hintMatch = Regex("(?:^#|^//|^<!--)\\s*([a-zA-Z0-9_\\-]+\\.[a-zA-Z0-9]{1,6})").find(firstLine)
+        val hintMatch = Regex(
+            "(?:^#|^//|^<!--|^/\\*)\\s*(?:file:\\s*)?([a-zA-Z0-9_./\\-]+\\.[a-zA-Z0-9]{1,8})",
+            RegexOption.IGNORE_CASE
+        ).find(firstLine)
         val langExt = LANG_TO_EXT[header.lowercase()] ?: "txt"
         if (hintMatch != null) {
             val candidate = hintMatch.groupValues[1]
-            val ext = candidate.substringAfterLast('.', langExt).lowercase()
-            return sanitizeFilename(candidate, ext, "code_$idx.$ext") to ext
+            val ext = candidate.substringAfterLast('/', candidate).substringAfterLast('.', langExt).lowercase()
+            val cleanRel = sanitizeRelativePath(candidate, ext, "code_$idx.$ext")
+            val baseName = cleanRel.substringAfterLast('/')
+            return Triple(baseName, cleanRel, ext)
         }
-        return "zenroute_file_$idx.$langExt" to langExt
+        val fallback = "zenroute_file_$idx.$langExt"
+        return Triple(fallback, fallback, langExt)
+    }
+
+    fun sanitizeRelativePath(raw: String, defaultExt: String, fallback: String): String {
+        val normalized = raw.replace('\\', '/').trim().trimStart('/')
+        val cleanSegments = normalized.split('/')
+            .map { seg -> seg.replace(Regex("[^a-zA-Z0-9._\\-]"), "_").trim('_') }
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .take(8)
+
+        if (cleanSegments.isEmpty()) return fallback
+        val last = cleanSegments.last()
+        val fixedLast = if (last.contains('.')) last else "$last.$defaultExt"
+        return (cleanSegments.dropLast(1) + fixedLast).joinToString("/")
     }
 
     fun sanitizeFilename(raw: String, defaultExt: String, fallback: String): String {
@@ -217,9 +288,11 @@ object ChatFileParser {
         "py" -> "text/x-python"
         "md" -> "text/markdown"
         "html", "htm" -> "text/html"
+        "css", "scss" -> "text/css"
+        "js", "jsx", "ts", "tsx" -> "text/javascript"
         "json" -> "application/json"
         "csv" -> "text/csv"
-        "xml" -> "application/xml"
+        "xml", "svg" -> "application/xml"
         "zip" -> "application/zip"
         "pdf" -> "application/pdf"
         "png" -> "image/png"
@@ -247,7 +320,6 @@ object ChatFileParser {
 
 object FileExportHelper {
 
-    // Supports files up to 52 MB while protecting Android heap from ZIP-bombs and Base64 OOM amplification
     const val MAX_ATTACHMENT_BYTES: Long = 52L * 1024L * 1024L
     private const val MAX_DECOMPRESSED_BYTES: Long = 20L * 1024L * 1024L
     private const val MAX_BINARY_BASE64_INPUT_BYTES: Long = 16L * 1024L * 1024L
@@ -262,6 +334,20 @@ object FileExportHelper {
         "rs", "rb", "php", "swift", "dart", "r", "lua", "pl", "tex", "log", "env",
         "gitignore", "dockerfile", "makefile", "svg", "rtf"
     )
+
+    fun collectSessionProjectFiles(messages: List<SavedChatMessage>): List<ExtractedFile> {
+        val latestByPath = LinkedHashMap<String, ExtractedFile>()
+        messages.forEach { msg ->
+            if (msg.role != "assistant" || msg.isLocalNotice || msg.meta == "Error") return@forEach
+            if (msg.content.isBlank()) return@forEach
+            val parsed = ChatFileParser.parse(msg.content)
+            parsed.files.forEach { file ->
+                val key = file.relativePath.ifBlank { file.filename }.lowercase()
+                latestByPath[key] = file
+            }
+        }
+        return latestByPath.values.toList()
+    }
 
     fun saveToDownloads(
         context: Context,
@@ -305,12 +391,15 @@ object FileExportHelper {
         val usedNames = HashSet<String>()
         ZipOutputStream(baos).use { zos ->
             files.forEachIndexed { index, file ->
-                var entryName = file.filename
-                if (!usedNames.add(entryName)) {
-                    val base = entryName.substringBeforeLast('.')
-                    val ext = entryName.substringAfterLast('.', "txt")
-                    entryName = "${base}_${index + 1}.$ext"
-                    usedNames.add(entryName)
+                var entryName = file.relativePath.ifBlank { file.filename }.trimStart('/')
+                if (!usedNames.add(entryName.lowercase())) {
+                    val dir = entryName.substringBeforeLast('/', "")
+                    val leaf = entryName.substringAfterLast('/')
+                    val base = leaf.substringBeforeLast('.')
+                    val ext = leaf.substringAfterLast('.', "txt")
+                    val dedupLeaf = "${base}_${index + 1}.$ext"
+                    entryName = if (dir.isNotEmpty()) "$dir/$dedupLeaf" else dedupLeaf
+                    usedNames.add(entryName.lowercase())
                 }
                 zos.putNextEntry(ZipEntry(entryName))
                 zos.write(file.bytes)
@@ -343,10 +432,6 @@ object FileExportHelper {
         }
     }
 
-    /**
-     * Reads text, code, Office XML, ZIP archives, images (downsampled safely up to 52 MB),
-     * and binary payloads with ZIP-bomb and Android heap OOM protection.
-     */
     fun readPickedAttachmentDetailed(context: Context, uri: Uri): AttachmentReadResult {
         return try {
             val resolver = context.contentResolver
@@ -380,7 +465,6 @@ object FileExportHelper {
 
             val sizeLong = rawBytes.size.toLong()
 
-            // 1. Images (.png, .jpg, .jpeg, .webp, .gif, .bmp, .heic) with OOM-safe subsampling
             val isImage = mime.startsWith("image/") || ext in IMAGE_EXTENSIONS
             if (isImage) {
                 val (finalBytes, finalMime) = prepareImageBytes(rawBytes, mime, ext)
@@ -397,7 +481,6 @@ object FileExportHelper {
                 )
             }
 
-            // 2. Office XML Documents (.docx, .xlsx, .pptx) — bounded decompression prevents ZIP bombs
             if (ext in OFFICE_ZIP_EXTENSIONS) {
                 val extracted = extractOfficeText(rawBytes, displayName, ext)
                 if (extracted.isNotBlank()) {
@@ -414,7 +497,6 @@ object FileExportHelper {
                 }
             }
 
-            // 3. ZIP Archives (.zip) — bounded decompression up to MAX_DECOMPRESSED_BYTES
             if (mime == "application/zip" || ext == "zip") {
                 val sb = StringBuilder()
                 sb.append("[Attached ZIP archive: $displayName (${formatBytes(sizeLong)})]\n")
@@ -456,7 +538,6 @@ object FileExportHelper {
                 )
             }
 
-            // 4. Plain text / code / markdown / json / csv / xml / logs
             val isTextFile = mime.startsWith("text/") ||
                 mime == "application/json" ||
                 mime == "application/xml" ||
@@ -485,7 +566,6 @@ object FileExportHelper {
                 )
             }
 
-            // 5. PDF, Audio, Video, or other binary format -> Base64 guarded against mobile heap OOM
             if (sizeLong > MAX_BINARY_BASE64_INPUT_BYTES) {
                 return AttachmentReadResult.Error(
                     "Binary file is ${formatBytes(sizeLong)} — max safe Base64 upload on mobile is ${formatBytes(MAX_BINARY_BASE64_INPUT_BYTES)}."
@@ -525,11 +605,6 @@ object FileExportHelper {
         return out.toByteArray()
     }
 
-    /**
-     * Preserves original crisp bytes & MIME for images <= 6 MB.
-     * For larger images (6 MB-52 MB), probes bounds first and subsamples with inSampleSize
-     * so huge photos never allocate full-resolution bitmaps in RAM before scaling.
-     */
     private fun prepareImageBytes(rawBytes: ByteArray, mime: String, ext: String): Pair<ByteArray, String> {
         val normalizedMime = when {
             mime == "image/png" || ext == "png" -> "image/png"

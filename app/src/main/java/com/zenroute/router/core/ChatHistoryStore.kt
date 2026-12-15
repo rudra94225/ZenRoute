@@ -20,7 +20,8 @@ data class SavedChatMessage(
     val thinking: String = "",
     val meta: String = "",
     val attachmentSummary: String = "",
-    val apiContextText: String = ""
+    val apiContextText: String = "",
+    val isLocalNotice: Boolean = false
 )
 
 data class ChatSession(
@@ -31,13 +32,14 @@ data class ChatSession(
     val providerId: String,
     val modelId: String,
     val messages: List<SavedChatMessage>,
-    val customTitle: Boolean = false
+    val customTitle: Boolean = false,
+    val activeSkillIds: List<String> = emptyList()
 )
 
 /**
  * Asynchronous, per-session file-backed chat history store.
  * - Never blocks Application.onCreate() with synchronous disk I/O.
- * - Persists each session to its own JSON file so streaming updates only touch one session.
+ * - Persists each session (including per-chat plugged skill IDs) to its own JSON file.
  * - Automatically migrates legacy monolithic zenroute_chat_history_v1.json files.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -104,7 +106,8 @@ class ChatHistoryStore(context: Context) {
         providerId: String,
         modelId: String,
         userMessage: SavedChatMessage,
-        assistantPlaceholder: SavedChatMessage
+        assistantPlaceholder: SavedChatMessage,
+        initialActiveSkillIds: List<String> = emptyList()
     ) {
         val now = System.currentTimeMillis()
         val updated: ChatSession
@@ -113,12 +116,18 @@ class ChatHistoryStore(context: Context) {
             updated = if (existing != null) {
                 val title = if (existing.customTitle) existing.title
                 else existing.title.ifBlank { buildTitle(userMessage.content) }
+                val mergedSkills = if (existing.activeSkillIds.isNotEmpty() || initialActiveSkillIds.isEmpty()) {
+                    existing.activeSkillIds
+                } else {
+                    initialActiveSkillIds.distinct()
+                }
                 existing.copy(
                     title = title,
                     updatedAtMs = now,
                     providerId = providerId,
                     modelId = modelId,
-                    messages = existing.messages + userMessage + assistantPlaceholder
+                    messages = existing.messages + userMessage + assistantPlaceholder,
+                    activeSkillIds = mergedSkills
                 )
             } else {
                 ChatSession(
@@ -129,11 +138,123 @@ class ChatHistoryStore(context: Context) {
                     providerId = providerId,
                     modelId = modelId,
                     messages = listOf(userMessage, assistantPlaceholder),
-                    customTitle = false
+                    customTitle = false,
+                    activeSkillIds = initialActiveSkillIds.distinct()
                 )
             }
         }
         upsertSession(updated, persistToDisk = true)
+    }
+
+    /**
+     * Records a local zero-token slash-command exchange in the chat log while marking
+     * both bubbles `isLocalNotice = true` so they are NEVER sent to upstream LLM APIs.
+     */
+    fun appendLocalNotice(
+        sessionId: String,
+        userCommand: String,
+        noticeMarkdown: String,
+        providerId: String = "",
+        modelId: String = "",
+        activeSkillIds: List<String> = emptyList()
+    ) {
+        val now = System.currentTimeMillis()
+        val baseId = System.nanoTime()
+        val cmdMsg = SavedChatMessage(
+            id = baseId,
+            role = "user",
+            content = userCommand,
+            meta = "ZenRoute Local • 0 tokens",
+            isLocalNotice = true
+        )
+        val replyMsg = SavedChatMessage(
+            id = baseId + 1L,
+            role = "assistant",
+            content = noticeMarkdown,
+            meta = "ZenRoute Local • 0 tokens",
+            isLocalNotice = true
+        )
+        val updated: ChatSession
+        synchronized(lock) {
+            val existing = _sessions.value.firstOrNull { it.id == sessionId }
+            updated = if (existing != null) {
+                existing.copy(
+                    updatedAtMs = now,
+                    messages = existing.messages + cmdMsg + replyMsg,
+                    activeSkillIds = activeSkillIds.distinct()
+                )
+            } else {
+                ChatSession(
+                    id = sessionId,
+                    title = "New Chat",
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                    providerId = providerId,
+                    modelId = modelId,
+                    messages = listOf(cmdMsg, replyMsg),
+                    customTitle = false,
+                    activeSkillIds = activeSkillIds.distinct()
+                )
+            }
+        }
+        upsertSession(updated, persistToDisk = true)
+    }
+
+    fun setSessionSkills(
+        sessionId: String,
+        skillIds: List<String>,
+        providerId: String = "",
+        modelId: String = ""
+    ) {
+        val clean = skillIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val existing: ChatSession?
+        synchronized(lock) {
+            existing = _sessions.value.firstOrNull { it.id == sessionId }
+        }
+        if (existing != null) {
+            upsertSession(
+                existing.copy(
+                    activeSkillIds = clean,
+                    updatedAtMs = System.currentTimeMillis()
+                ),
+                persistToDisk = true
+            )
+        } else if (clean.isNotEmpty()) {
+            val now = System.currentTimeMillis()
+            upsertSession(
+                ChatSession(
+                    id = sessionId,
+                    title = "New Chat",
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                    providerId = providerId,
+                    modelId = modelId,
+                    messages = emptyList(),
+                    customTitle = false,
+                    activeSkillIds = clean
+                ),
+                persistToDisk = true
+            )
+        }
+    }
+
+    fun removeSkillFromAllSessions(skillId: String) {
+        val modified = ArrayList<ChatSession>()
+        synchronized(lock) {
+            val updatedList = _sessions.value.map { s ->
+                if (skillId in s.activeSkillIds) {
+                    val next = s.copy(activeSkillIds = s.activeSkillIds.filterNot { it == skillId })
+                    modified.add(next)
+                    next
+                } else s
+            }
+            _sessions.value = updatedList
+        }
+        if (modified.isNotEmpty()) {
+            ioScope.launch {
+                modified.forEach { writeSessionFile(it) }
+            }
+        }
     }
 
     fun updateMessage(
@@ -237,7 +358,6 @@ class ChatHistoryStore(context: Context) {
     private fun loadAllSessionsFromDisk(): List<ChatSession> {
         val loaded = LinkedHashMap<String, ChatSession>()
 
-        // 1. Load v2 per-session files
         sessionsDir.listFiles()?.forEach { file ->
             if (!file.name.endsWith(".json")) return@forEach
             runCatching {
@@ -246,7 +366,6 @@ class ChatHistoryStore(context: Context) {
             }
         }
 
-        // 2. One-time migration from legacy v1 single-file JSON if present
         if (legacyStoreFile.exists()) {
             val migrated = runCatching {
                 val arr = JSONArray(legacyStoreFile.readText(Charsets.UTF_8))
@@ -284,8 +403,13 @@ class ChatHistoryStore(context: Context) {
                 if (m.apiContextText.isNotBlank()) {
                     put("apiContextText", m.apiContextText.take(MAX_PERSISTED_CONTEXT_CHARS))
                 }
+                if (m.isLocalNotice) {
+                    put("isLocalNotice", true)
+                }
             })
         }
+        val skillsArr = JSONArray()
+        s.activeSkillIds.forEach { skillsArr.put(it) }
         return JSONObject().apply {
             put("id", s.id)
             put("title", s.title)
@@ -294,6 +418,7 @@ class ChatHistoryStore(context: Context) {
             put("providerId", s.providerId)
             put("modelId", s.modelId)
             put("customTitle", s.customTitle)
+            put("activeSkillIds", skillsArr)
             put("messages", msgArr)
         }
     }
@@ -311,11 +436,22 @@ class ChatHistoryStore(context: Context) {
                         thinking = m.optString("thinking", ""),
                         meta = m.optString("meta", ""),
                         attachmentSummary = m.optString("attachmentSummary", ""),
-                        apiContextText = m.optString("apiContextText", "")
+                        apiContextText = m.optString("apiContextText", ""),
+                        isLocalNotice = m.optBoolean("isLocalNotice", false)
                     )
                 )
             }
         }
+        val skillsArr = o.optJSONArray("activeSkillIds")
+        val skillIds = if (skillsArr != null) {
+            buildList {
+                for (i in 0 until skillsArr.length()) {
+                    val id = skillsArr.optString(i, "").trim()
+                    if (id.isNotBlank()) add(id)
+                }
+            }.distinct()
+        } else emptyList()
+
         return ChatSession(
             id = o.getString("id"),
             title = o.optString("title", "New Chat"),
@@ -324,7 +460,8 @@ class ChatHistoryStore(context: Context) {
             providerId = o.optString("providerId", ""),
             modelId = o.optString("modelId", ""),
             messages = msgs,
-            customTitle = o.optBoolean("customTitle", false)
+            customTitle = o.optBoolean("customTitle", false),
+            activeSkillIds = skillIds
         )
     }
 

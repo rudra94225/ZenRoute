@@ -29,8 +29,7 @@ data class ActiveChatTask(
 /**
  * Application-scoped concurrent chat runner.
  * Keeps AI generations running smoothly in the background across New Chat, chat switching,
- * and tab navigation—without artificially locking users out of using the same cloud model
- * across multiple chats.
+ * and tab navigation—while preserving per-chat active skills across model changes and 429 failovers.
  */
 class ChatTaskManager(
     private val appPrefs: AppPrefs,
@@ -64,10 +63,6 @@ class ChatTaskManager(
         }
     }
 
-    /**
-     * Picks the best available idle (providerId, modelId) not currently active in another chat.
-     * Prefers starred Favorites first, then healthy connected providers.
-     */
     fun findIdleProviderAndModel(excludingSessionId: String? = null): Pair<String, String>? {
         val settings = appPrefs.settings.value
         val busyKeys = busyModelKeys(excludingSessionId)
@@ -107,7 +102,8 @@ class ChatTaskManager(
         displayUserText: String,
         attachmentSummary: String,
         apiMessages: List<ChatMessage>,
-        apiContextText: String = ""
+        apiContextText: String = "",
+        activeSkillIds: List<String> = emptyList()
     ): Boolean {
         if (isSessionRunning(sessionId)) return false
 
@@ -132,7 +128,8 @@ class ChatTaskManager(
             providerId = providerId,
             modelId = modelId,
             userMessage = userBubble,
-            assistantPlaceholder = replyPlaceholder
+            assistantPlaceholder = replyPlaceholder,
+            initialActiveSkillIds = activeSkillIds
         )
 
         val connRef = AtomicReference<HttpURLConnection?>(null)
@@ -157,7 +154,6 @@ class ChatTaskManager(
 
             fun pushLiveUpdate(isThinkingOnly: Boolean) {
                 val now = System.currentTimeMillis()
-                // Throttle UI updates to ~20fps so multi-chat streaming stays silky smooth
                 if (now - lastUiFlushMs.get() < 50L) return
                 lastUiFlushMs.set(now)
 
@@ -199,11 +195,12 @@ class ChatTaskManager(
                 )
 
                 val failoverTag = if (res.failoverCount > 0) " • failover x${res.failoverCount}" else ""
+                val skillTag = if (activeSkillIds.isNotEmpty()) " • ${activeSkillIds.size} skill" + (if (activeSkillIds.size > 1) "s" else "") else ""
                 historyStore.updateMessage(sessionId, replyMsgId, persistToDisk = true) { msg ->
                     msg.copy(
                         content = res.content,
                         thinking = res.thinking,
-                        meta = "${res.providerName} • ${res.modelUsed.substringAfterLast('/')} • ${res.latencyMs}ms$failoverTag"
+                        meta = "${res.providerName} • ${res.modelUsed.substringAfterLast('/')} • ${res.latencyMs}ms$failoverTag$skillTag"
                     )
                 }
             } catch (_: CancellationException) {
