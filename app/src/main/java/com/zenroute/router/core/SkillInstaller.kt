@@ -10,8 +10,8 @@ import java.util.Locale
 
 /**
  * Pure-Kotlin GitHub & local file skill/plugin installer (zero Termux, zero external dependencies).
- * - Fetches SKILL.md, AGENTS.md, CLAUDE.md, .cursorrules, slash commands (commands/*.md),
- *   and progressive-disclosure references (references/*.md) directly from GitHub.
+ * - Fetches SKILL.md, AGENTS.md, CLAUDE.md, .cursorrules, slash commands (in commands/),
+ *   and progressive-disclosure references (in references/) directly from GitHub.
  * - Falls back automatically to raw.githubusercontent.com if GitHub REST API is rate-limited.
  * - Auto-compacts noisy README/CLI setup boilerplate so plugins stay lean on tokens.
  */
@@ -78,7 +78,7 @@ object SkillInstaller {
 
             // 1. Resolve default branch & repo description (gracefully handles GitHub API rate limits)
             val repoMeta = fetchRepoMetadata(target.owner, target.repo)
-            val branchCandidates = buildList {
+            val branchCandidates = buildList<String> {
                 target.branch?.takeIf { it.isNotBlank() }?.let { add(it) }
                 repoMeta?.first?.takeIf { it.isNotBlank() }?.let { if (it !in this) add(it) }
                 if ("main" !in this) add("main")
@@ -418,7 +418,7 @@ object SkillInstaller {
         }
 
         if (prioritized.isNotEmpty()) {
-            return prioritized.sortedWith(compareBy({ it.first }, { it.second.length })).map { it.second }
+            return prioritized.sortedWith(compareBy<Pair<Int, String>>({ it.first }, { it.second.length })).map { it.second }
         }
 
         val readme = paths.firstOrNull { rel(it).equals("README.md", ignoreCase = true) }
@@ -580,7 +580,7 @@ object SkillInstaller {
         ) ?: return null
         return runCatching {
             val arr = JSONObject(raw).optJSONArray("tree") ?: return@runCatching null
-            buildList {
+            buildList<String> {
                 for (i in 0 until arr.length()) {
                     val item = arr.getJSONObject(i)
                     if (item.optString("type") == "blob") {
